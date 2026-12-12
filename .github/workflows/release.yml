@@ -8,12 +8,49 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *" # daily: release a new tray when mesh-llm releases
 
 permissions:
   contents: read
 
 jobs:
+  # On schedule: if mesh-llm has a release newer than MESH_VERSION, bump the
+  # tray's patch version, record the mesh version, commit and tag. Tags pushed
+  # with GITHUB_TOKEN start no workflow, so the windows job publishes here.
+  bump:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: bump
+        run: |
+          set -euo pipefail
+          mesh="$(gh api repos/Mesh-LLM/mesh-llm/releases/latest -q .tag_name)"
+          if [ "$(cat MESH_VERSION 2>/dev/null || true)" = "$mesh" ]; then
+            echo "mesh $mesh already released"; exit 0
+          fi
+          old="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          new="$(echo "$old" | awk -F. '{print $1"."$2"."$3+1}')"
+          sed -i "0,/^version = \"$old\"/s//version = \"$new\"/" Cargo.toml
+          sed -i "/^name = \"mesh-llm-tray\"/{n;s/^version = \"$old\"/version = \"$new\"/}" Cargo.lock
+          echo "$mesh" > MESH_VERSION
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Release $new for mesh-llm $mesh"
+          git tag "v$new"
+          git push origin HEAD "v$new"
+          echo "tag=v$new" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: bump
+    if: always() && (needs.bump.result == 'skipped' || needs.bump.outputs.tag != '')
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -25,8 +62,18 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.bump.outputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - run: cargo test --locked
       - run: cargo build --locked --release
+      - name: Smoke test (the tray starts and stays up)
+        run: |
+          set -euo pipefail
+          ./target/release/mesh-llm-tray.exe & pid=$!
+          sleep 10
+          kill -0 "$pid" || { echo "tray exited early"; exit 1; }
+          taskkill //F //IM mesh-llm-tray.exe || true
       - name: Checksum
         run: |
           set -euo pipefail
@@ -39,9 +86,12 @@ jobs:
           path: dist/*
           if-no-files-found: error
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || needs.bump.outputs.tag != ''
+        env:
+          TAG: ${{ needs.bump.outputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          GITHUB_REF_NAME="$TAG"
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           test "v$version" = "$GITHUB_REF_NAME"
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
