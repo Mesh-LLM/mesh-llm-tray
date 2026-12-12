@@ -1,0 +1,48 @@
+name: Release
+
+# Builds mesh-llm-tray.exe on Windows and publishes it with its .sha256.
+# Push a tag vX.Y.Z (matching Cargo.toml) to release; on master it only builds.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # publish the release on tags
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - run: cargo build --locked --release
+      - name: Checksum
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp target/release/mesh-llm-tray.exe dist/
+          cd dist && sha256sum mesh-llm-tray.exe > mesh-llm-tray.exe.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mesh-llm-tray-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "v$version" = "$GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+            dist/mesh-llm-tray.exe dist/mesh-llm-tray.exe.sha256
