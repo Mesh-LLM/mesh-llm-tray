@@ -1,20 +1,26 @@
 //! MeshLLM in the Windows notification area: the logo says whether the local
-//! node is up, and a menu opens its console, starts or stops it.
-//! Everything goes through what a person would use: the console port, the
-//! `mesh-llm` scheduled task and `mesh-llm stop`.
+//! node is up, and a menu opens its console, starts or stops it, and pauses
+//! the work it takes from the mesh.
+//! Everything goes through what a person would use: the console port and its
+//! local API, the `mesh-llm` scheduled task and `mesh-llm stop`.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod autostart;
+mod host;
 mod icon;
 mod node;
+mod policy;
+mod settings;
 mod single_instance;
 
-use node::NodeState;
+use node::{Activity, NodeState};
+use policy::{Inputs, Pause, Reason};
+use settings::{AWAY_CHOICES, Settings};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, DeviceEventFilter, EventLoopBuilder};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 const POLL: Duration = Duration::from_secs(3);
@@ -25,11 +31,38 @@ enum UserEvent {
 
 struct Items {
     status: MenuItem,
+    activity: MenuItem,
     open: MenuItem,
     start: MenuItem,
     stop: MenuItem,
+    pause: CheckMenuItem,
+    until_away: CheckMenuItem,
+    on_battery: CheckMenuItem,
+    away: Submenu,
+    away_choices: Vec<(u64, CheckMenuItem)>,
     autostart: CheckMenuItem,
     quit: MenuItem,
+}
+
+impl Items {
+    /// Make the ticks match the settings, whatever the click toggled.
+    fn show(&self, settings: &Settings) {
+        self.pause.set_checked(settings.pause == Pause::Indefinite);
+        self.until_away
+            .set_checked(settings.pause == Pause::UntilAway);
+        self.on_battery.set_checked(settings.pause_on_battery);
+        for (mins, item) in &self.away_choices {
+            item.set_checked(*mins == settings.away_after_mins);
+        }
+    }
+}
+
+/// What the loop keeps between polls.
+struct Shown {
+    state: Option<NodeState>,
+    tooltip: String,
+    /// The tray put the node's activity override on hold and must lift it.
+    held: bool,
 }
 
 fn main() {
@@ -47,23 +80,45 @@ fn main() {
         let _ = proxy.send_event(UserEvent::Menu(event));
     })));
 
+    let mut settings = Settings::load();
+    let away_choices: Vec<(u64, CheckMenuItem)> = AWAY_CHOICES
+        .iter()
+        .map(|mins| {
+            let item = CheckMenuItem::new(format!("{mins} minutes"), true, false, None);
+            (*mins, item)
+        })
+        .collect();
     let items = Items {
         status: MenuItem::new("MeshLLM", false, None),
+        activity: MenuItem::new("", false, None),
         open: MenuItem::new("Open console", false, None),
         start: MenuItem::new("Start node", false, None),
         stop: MenuItem::new("Stop node", false, None),
+        pause: CheckMenuItem::new("Pause", true, false, None),
+        until_away: CheckMenuItem::new("Pause until I am away", true, false, None),
+        on_battery: CheckMenuItem::new("Pause on battery", true, false, None),
+        away: Submenu::new("Away after", true),
+        away_choices,
         autostart: CheckMenuItem::new("Start with Windows", true, autostart::is_enabled(), None),
         quit: MenuItem::new("Quit", true, None),
     };
+    for (_, item) in &items.away_choices {
+        let _ = items.away.append(item);
+    }
+    items.show(&settings);
     let mut tray: Option<TrayIcon> = None;
-    let mut shown: Option<NodeState> = None;
+    let mut shown = Shown {
+        state: None,
+        tooltip: String::new(),
+        held: false,
+    };
     // A fixed deadline: events that wake the loop in between must not push
     // the next probe back, or a busy desktop would never refresh the icon.
     let mut next_poll = Instant::now() + POLL;
 
     event_loop.run(move |event, _, control_flow| {
         if Instant::now() >= next_poll {
-            refresh(tray.as_ref(), &items, &mut shown);
+            refresh(tray.as_ref(), &items, &mut settings, &mut shown);
             next_poll = Instant::now() + POLL;
         }
         *control_flow = ControlFlow::WaitUntil(next_poll);
@@ -72,10 +127,16 @@ fn main() {
                 let menu = Menu::new();
                 let _ = menu.append_items(&[
                     &items.status,
+                    &items.activity,
                     &PredefinedMenuItem::separator(),
                     &items.open,
                     &items.start,
                     &items.stop,
+                    &PredefinedMenuItem::separator(),
+                    &items.pause,
+                    &items.until_away,
+                    &items.on_battery,
+                    &items.away,
                     &PredefinedMenuItem::separator(),
                     &items.autostart,
                     &items.quit,
@@ -88,7 +149,7 @@ fn main() {
                     .inspect_err(|error| log(&format!("tray icon not created: {error}")))
                     .ok();
                 log(&format!("tray icon created: {}", tray.is_some()));
-                refresh(tray.as_ref(), &items, &mut shown);
+                refresh(tray.as_ref(), &items, &mut settings, &mut shown);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id == items.open.id() {
@@ -108,15 +169,52 @@ fn main() {
                 } else if event.id == items.quit.id() {
                     tray.take();
                     *control_flow = ControlFlow::Exit;
+                    return;
+                } else if let Some(changed) = pick(&event, &items, &settings) {
+                    settings = changed;
+                    if !settings.save() {
+                        log("settings: could not save");
+                    }
+                    items.show(&settings);
                 }
+                refresh(tray.as_ref(), &items, &mut settings, &mut shown);
             }
             _ => {}
         }
     });
 }
 
-/// Probe the node and, when its state changed, update the icon, tooltip and menu.
-fn refresh(tray: Option<&TrayIcon>, items: &Items, shown: &mut Option<NodeState>) {
+/// The settings after a click on one of the pause items, if it was one.
+fn pick(event: &MenuEvent, items: &Items, settings: &Settings) -> Option<Settings> {
+    let mut next = settings.clone();
+    let toggle = |pause| {
+        if settings.pause == pause {
+            Pause::Off
+        } else {
+            pause
+        }
+    };
+    if event.id == items.pause.id() {
+        next.pause = toggle(Pause::Indefinite);
+    } else if event.id == items.until_away.id() {
+        next.pause = toggle(Pause::UntilAway);
+    } else if event.id == items.on_battery.id() {
+        next.pause_on_battery = !settings.pause_on_battery;
+    } else if let Some((mins, _)) = items
+        .away_choices
+        .iter()
+        .find(|(_, item)| event.id == *item.id())
+    {
+        next.away_after_mins = *mins;
+    } else {
+        return None;
+    }
+    Some(next)
+}
+
+/// Probe the node, apply the pause the settings ask for, and update the
+/// icon, tooltip and menu.
+fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, shown: &mut Shown) {
     let state = node::probe();
     let service = node::service_installed();
     let running = state == NodeState::Running;
@@ -131,12 +229,73 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, shown: &mut Option<NodeState>
         (NodeState::Stopped, false) => "MeshLLM is stopped (run `mesh-llm setup` first)",
     };
     items.status.set_text(label);
-    if *shown != Some(state) {
+
+    let decision = policy::decide(Inputs {
+        pause: settings.pause,
+        pause_on_battery: settings.pause_on_battery,
+        on_battery: host::on_battery(),
+        idle: host::idle(),
+        away_after: settings.away_after(),
+    });
+    if decision.end_until_away {
+        log("you are away: the pause ends");
+        settings.pause = Pause::Off;
+        if !settings.save() {
+            log("settings: could not save");
+        }
+        items.show(settings);
+    }
+    let mut activity = running.then(node::activity).flatten();
+    if let Some(now) = activity {
+        let want = decision.hold.is_some();
+        if (want && !now.held) || (!want && shown.held && now.held) {
+            if node::set_held(want) {
+                log(&format!("activity override held: {want}"));
+            } else {
+                log(&format!("activity override: could not set {want}"));
+            }
+            activity = node::activity();
+        }
+        shown.held = want;
+    }
+    let activity_label = activity_label(decision.hold, activity);
+    items.activity.set_text(&activity_label);
+
+    if shown.state != Some(state) {
         if let Some(tray) = tray {
             let _ = tray.set_icon(Some(icon::for_state(state)));
-            let _ = tray.set_tooltip(Some(label));
         }
-        *shown = Some(state);
+        shown.state = Some(state);
+    }
+    let tooltip = format!("{label}\n{activity_label}");
+    if shown.tooltip != tooltip {
+        if let Some(tray) = tray {
+            let _ = tray.set_tooltip(Some(&tooltip));
+        }
+        shown.tooltip = tooltip;
+    }
+}
+
+/// The second line of the menu: whether the node takes work from the mesh.
+fn activity_label(hold: Option<Reason>, activity: Option<Activity>) -> String {
+    match (hold, activity) {
+        (
+            Some(_),
+            Some(Activity {
+                accepting_remote: true,
+                ..
+            }),
+        ) => "Pause not applied: set [runtime.activity] enabled = true in the node config".into(),
+        (Some(reason), _) => reason.label().into(),
+        (
+            None,
+            Some(Activity {
+                accepting_remote: true,
+                ..
+            }),
+        ) => "Sharing with the mesh".into(),
+        (None, Some(_)) => "Not taking mesh work".into(),
+        (None, None) => "Not sharing".into(),
     }
 }
 
@@ -150,5 +309,35 @@ fn log(line: &str) {
         .open(path)
     {
         let _ = writeln!(file, "{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHARING: Activity = Activity {
+        held: false,
+        accepting_remote: true,
+    };
+    const PAUSED: Activity = Activity {
+        held: true,
+        accepting_remote: false,
+    };
+
+    #[test]
+    fn the_menu_says_whether_the_node_shares() {
+        assert_eq!(activity_label(None, Some(SHARING)), "Sharing with the mesh");
+        assert_eq!(activity_label(None, None), "Not sharing");
+        assert_eq!(
+            activity_label(Some(Reason::OnBattery), Some(PAUSED)),
+            "Paused on battery"
+        );
+    }
+
+    #[test]
+    fn a_pause_the_node_ignores_points_at_its_config() {
+        let label = activity_label(Some(Reason::Paused), Some(SHARING));
+        assert!(label.contains("[runtime.activity]"), "{label}");
     }
 }
