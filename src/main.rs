@@ -43,9 +43,9 @@ fn main() {
     // and every such event would wake the loop.
     event_loop.set_device_event_filter(DeviceEventFilter::Always);
     let proxy = event_loop.create_proxy();
-    MenuEvent::set_event_handler(Some(move |event| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
         let _ = proxy.send_event(UserEvent::Menu(event));
-    }));
+    })));
 
     let items = Items {
         status: MenuItem::new("MeshLLM", false, None),
