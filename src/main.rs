@@ -110,7 +110,8 @@ fn main() {
     let mut shown = Shown {
         state: None,
         tooltip: String::new(),
-        held: false,
+        // An override still set by an earlier run is the tray's to lift.
+        held: true,
     };
     // A fixed deadline: events that wake the loop in between must not push
     // the next probe back, or a busy desktop would never refresh the icon.
