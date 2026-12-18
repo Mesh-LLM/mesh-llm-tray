@@ -1,6 +1,7 @@
 # MeshLLM tray
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Mesh-LLM/mesh-llm-tray/badge)](https://scorecard.dev/viewer/?uri=github.com/Mesh-LLM/mesh-llm-tray)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18347/badge)](https://www.bestpractices.dev/projects/18347)
 
 A Windows notification-area icon for a local [MeshLLM](https://github.com/Mesh-LLM/mesh-llm) node, for people who installed it with `install.ps1` and would rather not keep a terminal open.
 
