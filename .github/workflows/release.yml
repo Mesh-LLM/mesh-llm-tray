@@ -55,6 +55,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write # publish the release on tags
+      id-token: write # sign the provenance attestation (Sigstore)
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
     defaults:
@@ -85,6 +87,11 @@ jobs:
           name: mesh-llm-tray-windows-x86_64
           path: dist/*
           if-no-files-found: error
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v') || needs.bump.outputs.tag != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/mesh-llm-tray.exe
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v') || needs.bump.outputs.tag != ''
         env:

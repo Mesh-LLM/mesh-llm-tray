@@ -1,5 +1,7 @@
 # MeshLLM tray
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Mesh-LLM/mesh-llm-tray/badge)](https://scorecard.dev/viewer/?uri=github.com/Mesh-LLM/mesh-llm-tray)
+
 A Windows notification-area icon for a local [MeshLLM](https://github.com/Mesh-LLM/mesh-llm) node, for people who installed it with `install.ps1` and would rather not keep a terminal open.
 
 <img width="414" height="409" alt="image" src="https://github.com/user-attachments/assets/2d39e7f6-3e98-47b9-8f5c-9839f71e53c0" />
@@ -17,6 +19,14 @@ It only uses what a person would: the console port, the scheduled task and the `
 ## Install
 
 Download `mesh-llm-tray.exe` from the latest release, check it against the `.sha256` next to it, run it, and tick **Start with Windows** in its menu. The downloaded file can go after that. Windows 11 puts new icons behind the `^` arrow of the taskbar; drag it out to keep it visible.
+
+### Verify a download
+
+Releases from now on carry a signed build provenance attestation, which shows the exe was built by this repository's release workflow. With the GitHub CLI:
+
+```bash
+gh attestation verify mesh-llm-tray.exe --repo Mesh-LLM/mesh-llm-tray
+```
 
 To update, quit the running icon from its menu, run the new version and tick **Start with Windows** again.
 
