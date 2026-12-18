@@ -48,15 +48,19 @@ jobs:
           git switch -c "$branch"
           git commit -am "$title"
           git push --force origin "$branch"
-          if [ -z "$(gh pr list --head "$branch" --state open --json number -q '.[].number')" ]; then
-            gh pr create --base master --head "$branch" --title "$title" \
-              --body "mesh-llm $mesh is out. Merging this releases the tray v$new."
-          else
-            gh pr edit "$branch" --title "$title"
-          fi
           # Pushes made with GITHUB_TOKEN start no workflow: run CI on the
           # branch so the pull request gets its checks.
           gh workflow run release.yml --ref "$branch"
+          if [ -n "$(gh pr list --head "$branch" --state open --json number -q '.[].number')" ]; then
+            gh pr edit "$branch" --title "$title"
+          elif ! gh pr create --base master --head "$branch" --title "$title" \
+              --body "mesh-llm $mesh is out. Merging this releases the tray v$new."; then
+            # The organization may not let GitHub Actions open pull requests.
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/master...$branch?expand=1"
+            echo "Open the release pull request: $url" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Could not open the pull request; open it from $url"
+            exit 1
+          fi
 
   # Formatting and clippy, warnings as errors. Not on the daily schedule,
   # which only checks for a new mesh-llm release.
