@@ -392,7 +392,7 @@ fn run_logged(verb: &'static str, model: &str, child: Option<std::process::Child
             log(&format!(
                 "{verb} {model}: failed ({}): {}",
                 output.status,
-                detail.trim()
+                detail.split_whitespace().collect::<Vec<_>>().join(" ")
             ));
         }
         Err(error) => log(&format!("{verb} {model}: {error}")),

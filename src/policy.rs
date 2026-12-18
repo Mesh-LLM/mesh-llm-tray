@@ -113,21 +113,26 @@ pub fn game_plan(game_mode: bool, loaded: &[String], remembered: &[String]) -> G
 }
 
 /// The remembered models the node does not list yet. A model loaded from a
-/// file can come back under another name (`local-gguf/sha256-...`), so a
-/// loaded model that matches nothing remembered stands for one that is
-/// missing: when there are at least as many of those, all are back.
+/// file comes back under another `local-gguf/sha256-...` name, so such a
+/// loaded model that matches nothing remembered stands for one missing
+/// `local-gguf/` model: when there are at least as many, those are back.
 fn missing(loaded: &[String], remembered: &[String]) -> Vec<String> {
+    let is_gguf = |name: &str| name.to_ascii_lowercase().starts_with("local-gguf/");
     let missing: Vec<String> = remembered
         .iter()
         .filter(|model| !loaded.iter().any(|name| same_model(name, model)))
         .cloned()
         .collect();
-    let unknown = loaded
+    let unknown_gguf = loaded
         .iter()
-        .filter(|name| !remembered.iter().any(|model| same_model(name, model)))
+        .filter(|name| is_gguf(name) && !remembered.iter().any(|model| same_model(name, model)))
         .count();
-    if unknown >= missing.len() {
-        Vec::new()
+    let missing_gguf = missing.iter().filter(|model| is_gguf(model)).count();
+    if unknown_gguf >= missing_gguf {
+        missing
+            .into_iter()
+            .filter(|model| !is_gguf(model))
+            .collect()
     } else {
         missing
     }
@@ -290,14 +295,27 @@ mod tests {
     }
 
     #[test]
-    fn a_gguf_model_back_under_its_short_name_counts_as_back() {
-        // The only model, loaded from a file, comes back as local-gguf/sha256-...
+    fn a_gguf_model_back_under_another_name_counts_as_back() {
+        // Seen on MeshLLM 0.81.0: unloaded as the full sha256 name, it comes
+        // back under a short one that is not even a prefix of it.
         let plan = game_plan(
             false,
-            &names(&["local-gguf/sha256-0123456789ab"]),
-            &names(&["Qwen3-0.6B-Q8_0"]),
+            &names(&["local-gguf/sha256-8465627f3328b215"]),
+            &names(&[
+                "local-gguf/sha256-9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+            ]),
         );
         assert_eq!(plan, GamePlan::default());
+    }
+
+    #[test]
+    fn another_loaded_model_does_not_hide_a_failed_load() {
+        let plan = game_plan(
+            false,
+            &names(&["local-gguf/sha256-8465627f3328b215"]),
+            &names(&["Qwen3-8B-Q4_K_M"]),
+        );
+        assert_eq!(plan.load, names(&["Qwen3-8B-Q4_K_M"]));
     }
 
     #[test]
@@ -313,10 +331,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_model_does_not_stand_for_two_missing_ones() {
-        let plan = game_plan(false, &names(&["other"]), &names(&["a", "b"]));
-        assert_eq!(plan.load, names(&["a", "b"]));
-        assert_eq!(plan.remember, names(&["a", "b"]));
+    fn one_unknown_gguf_model_does_not_stand_for_two_missing_ones() {
+        let plan = game_plan(
+            false,
+            &names(&["local-gguf/sha256-1111111111111111"]),
+            &names(&["local-gguf/sha256-aaaa", "local-gguf/sha256-bbbb"]),
+        );
+        assert_eq!(plan.load.len(), 2);
     }
 
     #[test]
