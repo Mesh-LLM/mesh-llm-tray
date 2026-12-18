@@ -17,6 +17,7 @@ pub enum Pause {
 /// Why the node is held paused; the highest priority one wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
+    GameMode,
     Paused,
     UntilAway,
     OnBattery,
@@ -25,6 +26,7 @@ pub enum Reason {
 impl Reason {
     pub fn label(self) -> &'static str {
         match self {
+            Reason::GameMode => "Game mode: models unloaded",
             Reason::Paused => "Paused",
             Reason::UntilAway => "Paused until you are away",
             Reason::OnBattery => "Paused on battery",
@@ -36,6 +38,8 @@ impl Reason {
 #[derive(Clone, Copy, Debug)]
 pub struct Inputs {
     pub pause: Pause,
+    /// The models are unloaded so a game gets the GPU.
+    pub game_mode: bool,
     pub pause_on_battery: bool,
     pub on_battery: bool,
     /// Time since the last keyboard or mouse input in this session.
@@ -60,6 +64,7 @@ pub fn decide(inputs: Inputs) -> Decision {
         inputs.pause
     };
     let hold = match pause {
+        _ if inputs.game_mode => Some(Reason::GameMode),
         Pause::Indefinite => Some(Reason::Paused),
         Pause::UntilAway => Some(Reason::UntilAway),
         Pause::Off if inputs.pause_on_battery && inputs.on_battery => Some(Reason::OnBattery),
@@ -68,6 +73,44 @@ pub fn decide(inputs: Inputs) -> Decision {
     Decision {
         hold,
         end_until_away,
+    }
+}
+
+/// What game mode asks of the node's local models on one poll.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GamePlan {
+    pub unload: Vec<String>,
+    pub load: Vec<String>,
+    /// The models to load again when game mode ends.
+    pub remember: Vec<String>,
+}
+
+/// In game mode, unload whatever is loaded, including models the node
+/// loads again after a restart, and remember them all. Out of it, load back
+/// the remembered models that are not loaded yet, once.
+pub fn game_plan(game_mode: bool, loaded: &[String], remembered: &[String]) -> GamePlan {
+    if game_mode {
+        let mut remember = remembered.to_vec();
+        for model in loaded {
+            if !remember.contains(model) {
+                remember.push(model.clone());
+            }
+        }
+        GamePlan {
+            unload: loaded.to_vec(),
+            load: Vec::new(),
+            remember,
+        }
+    } else {
+        GamePlan {
+            unload: Vec::new(),
+            load: remembered
+                .iter()
+                .filter(|model| !loaded.contains(model))
+                .cloned()
+                .collect(),
+            remember: Vec::new(),
+        }
     }
 }
 
@@ -80,6 +123,7 @@ mod tests {
     fn inputs(pause: Pause) -> Inputs {
         Inputs {
             pause,
+            game_mode: false,
             pause_on_battery: true,
             on_battery: false,
             idle: Duration::ZERO,
@@ -145,5 +189,47 @@ mod tests {
         let decision = decide(i);
         assert!(decision.end_until_away);
         assert_eq!(decision.hold, Some(Reason::OnBattery));
+    }
+
+    #[test]
+    fn game_mode_outranks_every_pause() {
+        for pause in [Pause::Off, Pause::Indefinite, Pause::UntilAway] {
+            let mut i = inputs(pause);
+            i.game_mode = true;
+            i.on_battery = true;
+            assert_eq!(decide(i).hold, Some(Reason::GameMode), "{pause:?}");
+        }
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn game_mode_unloads_and_remembers_what_is_loaded() {
+        let plan = game_plan(true, &names(&["a", "b"]), &[]);
+        assert_eq!(plan.unload, names(&["a", "b"]));
+        assert_eq!(plan.remember, names(&["a", "b"]));
+        assert!(plan.load.is_empty());
+    }
+
+    #[test]
+    fn a_model_reloaded_during_game_mode_is_unloaded_again_and_kept_once() {
+        let plan = game_plan(true, &names(&["a"]), &names(&["a", "b"]));
+        assert_eq!(plan.unload, names(&["a"]));
+        assert_eq!(plan.remember, names(&["a", "b"]));
+    }
+
+    #[test]
+    fn leaving_game_mode_loads_back_only_what_is_missing() {
+        let plan = game_plan(false, &names(&["b"]), &names(&["a", "b"]));
+        assert_eq!(plan.load, names(&["a"]));
+        assert!(plan.unload.is_empty());
+        assert!(plan.remember.is_empty());
+    }
+
+    #[test]
+    fn outside_game_mode_with_nothing_remembered_nothing_happens() {
+        assert_eq!(game_plan(false, &names(&["a"]), &[]), GamePlan::default());
     }
 }

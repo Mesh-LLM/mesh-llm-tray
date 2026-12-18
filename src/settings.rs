@@ -13,6 +13,9 @@ const DEFAULT_AWAY_MINS: u64 = 10;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub pause: Pause,
+    pub game_mode: bool,
+    /// Models game mode unloaded, to load back when it ends.
+    pub game_models: Vec<String>,
     pub pause_on_battery: bool,
     pub away_after_mins: u64,
 }
@@ -21,6 +24,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             pause: Pause::Off,
+            game_mode: false,
+            game_models: Vec::new(),
             pause_on_battery: true,
             away_after_mins: DEFAULT_AWAY_MINS,
         }
@@ -59,6 +64,13 @@ impl Settings {
             Some("until_away") => Pause::UntilAway,
             _ => Pause::Off,
         };
+        settings.game_mode = value.get("game_mode").and_then(Value::as_bool) == Some(true);
+        if let Some(models) = value.get("game_models").and_then(Value::as_array) {
+            settings.game_models = models
+                .iter()
+                .filter_map(|model| Some(model.as_str()?.to_string()))
+                .collect();
+        }
         if let Some(on) = value.get("pause_on_battery").and_then(Value::as_bool) {
             settings.pause_on_battery = on;
         }
@@ -78,6 +90,8 @@ impl Settings {
         };
         let value = json!({
             "pause": pause,
+            "game_mode": self.game_mode,
+            "game_models": self.game_models,
             "pause_on_battery": self.pause_on_battery,
             "away_after_mins": self.away_after_mins,
         });
@@ -108,6 +122,8 @@ mod tests {
     fn settings_round_trip_through_json() {
         let settings = Settings {
             pause: Pause::UntilAway,
+            game_mode: true,
+            game_models: vec!["Qwen3-8B-Q4_K_M".into()],
             pause_on_battery: false,
             away_after_mins: 30,
         };
