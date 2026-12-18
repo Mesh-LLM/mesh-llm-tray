@@ -4,6 +4,8 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+## 0.3.0 (2026-12-18)
+
 - Game mode keeps a model to load back until the node lists it again, asks again every minute (up to 5 tries), logs why `mesh-llm load` or `unload` failed, and the menu says "Loading models back..." or "Not sharing: no model loaded" instead of "Sharing with the mesh".
 - **Game mode (free the GPU)** unloads the node's models (`mesh-llm unload`) and loads them back when it ends (`mesh-llm load`); it also pauses the node.
 - The menu shows whether the node takes work from the mesh. **Pause**, **Pause until I am away** (5, 10 or 30 minutes without keyboard or mouse input) and **Pause on battery** hold the node through its local activity API; they need MeshLLM 0.81.0 with `[runtime.activity] enabled = true` in the node config, and the menu says when that is missing. Choices are kept in `%APPDATA%\MeshLLM Tray\settings.json`.
