@@ -35,6 +35,7 @@ struct Items {
     open: MenuItem,
     start: MenuItem,
     stop: MenuItem,
+    game_mode: CheckMenuItem,
     pause: CheckMenuItem,
     until_away: CheckMenuItem,
     on_battery: CheckMenuItem,
@@ -47,6 +48,7 @@ struct Items {
 impl Items {
     /// Make the ticks match the settings, whatever the click toggled.
     fn show(&self, settings: &Settings) {
+        self.game_mode.set_checked(settings.game_mode);
         self.pause.set_checked(settings.pause == Pause::Indefinite);
         self.until_away
             .set_checked(settings.pause == Pause::UntilAway);
@@ -63,7 +65,13 @@ struct Shown {
     tooltip: String,
     /// The tray put the node's activity override on hold and must lift it.
     held: bool,
+    /// When game mode last asked the node to unload, so a slow unload is
+    /// not asked for again on every poll.
+    unloading_since: Option<Instant>,
 }
+
+/// How long an unload may take before game mode asks again.
+const UNLOAD_RETRY: Duration = Duration::from_secs(30);
 
 fn main() {
     // Released when the process ends: the event loop below never returns.
@@ -94,6 +102,7 @@ fn main() {
         open: MenuItem::new("Open console", false, None),
         start: MenuItem::new("Start node", false, None),
         stop: MenuItem::new("Stop node", false, None),
+        game_mode: CheckMenuItem::new("Game mode (free the GPU)", true, false, None),
         pause: CheckMenuItem::new("Pause", true, false, None),
         until_away: CheckMenuItem::new("Pause until I am away", true, false, None),
         on_battery: CheckMenuItem::new("Pause on battery", true, false, None),
@@ -112,6 +121,7 @@ fn main() {
         tooltip: String::new(),
         // An override still set by an earlier run is the tray's to lift.
         held: true,
+        unloading_since: None,
     };
     // A fixed deadline: events that wake the loop in between must not push
     // the next probe back, or a busy desktop would never refresh the icon.
@@ -134,6 +144,7 @@ fn main() {
                     &items.start,
                     &items.stop,
                     &PredefinedMenuItem::separator(),
+                    &items.game_mode,
                     &items.pause,
                     &items.until_away,
                     &items.on_battery,
@@ -195,7 +206,9 @@ fn pick(event: &MenuEvent, items: &Items, settings: &Settings) -> Option<Setting
             pause
         }
     };
-    if event.id == items.pause.id() {
+    if event.id == items.game_mode.id() {
+        next.game_mode = !settings.game_mode;
+    } else if event.id == items.pause.id() {
         next.pause = toggle(Pause::Indefinite);
     } else if event.id == items.until_away.id() {
         next.pause = toggle(Pause::UntilAway);
@@ -233,6 +246,7 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
 
     let decision = policy::decide(Inputs {
         pause: settings.pause,
+        game_mode: settings.game_mode,
         pause_on_battery: settings.pause_on_battery,
         on_battery: host::on_battery(),
         idle: host::idle(),
@@ -259,6 +273,9 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
         }
         shown.held = want;
     }
+    if running {
+        game_mode(settings, shown);
+    }
     let activity_label = activity_label(decision.hold, activity);
     items.activity.set_text(&activity_label);
 
@@ -277,16 +294,48 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
     }
 }
 
+/// Unload the node's models in game mode, load them back after it.
+fn game_mode(settings: &mut Settings, shown: &mut Shown) {
+    let Some(loaded) = node::local_models() else {
+        return;
+    };
+    let plan = policy::game_plan(settings.game_mode, &loaded, &settings.game_models);
+    if plan.unload.is_empty() {
+        shown.unloading_since = None;
+    } else if shown
+        .unloading_since
+        .is_none_or(|since| since.elapsed() >= UNLOAD_RETRY)
+    {
+        for model in &plan.unload {
+            log(&format!("game mode: unloading {model}"));
+            node::unload(model);
+        }
+        shown.unloading_since = Some(Instant::now());
+    }
+    for model in &plan.load {
+        log(&format!("game mode over: loading {model}"));
+        node::load(model);
+    }
+    if plan.remember != settings.game_models {
+        settings.game_models = plan.remember;
+        if !settings.save() {
+            log("settings: could not save");
+        }
+    }
+}
+
 /// The second line of the menu: whether the node takes work from the mesh.
 fn activity_label(hold: Option<Reason>, activity: Option<Activity>) -> String {
     match (hold, activity) {
         (
-            Some(_),
+            Some(reason),
             Some(Activity {
                 accepting_remote: true,
                 ..
             }),
-        ) => "Pause not applied: set [runtime.activity] enabled = true in the node config".into(),
+        ) if reason != Reason::GameMode => {
+            "Pause not applied: set [runtime.activity] enabled = true in the node config".into()
+        }
         (Some(reason), _) => reason.label().into(),
         (
             None,
@@ -340,5 +389,10 @@ mod tests {
     fn a_pause_the_node_ignores_points_at_its_config() {
         let label = activity_label(Some(Reason::Paused), Some(SHARING));
         assert!(label.contains("[runtime.activity]"), "{label}");
+        // Game mode unloads the models whatever the config says.
+        assert_eq!(
+            activity_label(Some(Reason::GameMode), Some(SHARING)),
+            "Game mode: models unloaded"
+        );
     }
 }

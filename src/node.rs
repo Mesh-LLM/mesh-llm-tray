@@ -163,6 +163,43 @@ pub fn set_held(held: bool) -> bool {
     reply.is_some_and(|(status, _)| status == 200)
 }
 
+/// The models this node serves itself, by the names `mesh-llm load` takes.
+pub fn local_models() -> Option<Vec<String>> {
+    let (status, body) = request("GET", "/api/runtime", None)?;
+    let runtime: serde_json::Value = (status == 200)
+        .then(|| serde_json::from_str(&body).ok())
+        .flatten()?;
+    Some(
+        runtime
+            .get("models")?
+            .as_array()?
+            .iter()
+            .filter_map(|model| Some(model.get("name")?.as_str()?.to_string()))
+            .collect(),
+    )
+}
+
+/// `mesh-llm unload <model>`, which frees the model's memory. The command
+/// reads the owner-control credential the node keeps for its owner.
+pub fn unload(model: &str) {
+    model_command("unload", model);
+}
+
+/// `mesh-llm load <model>`. Loading can outlast the command's own wait; the
+/// node finishes it anyway.
+pub fn load(model: &str) {
+    model_command("load", model);
+}
+
+fn model_command(verb: &str, model: &str) {
+    if let Some(exe) = mesh_llm_exe() {
+        let port = console_port().to_string();
+        let _ = hidden(exe)
+            .args([verb, model, "--port", port.as_str()])
+            .spawn();
+    }
+}
+
 /// One HTTP/1.1 request to the console port; the status and body.
 fn request(method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
     let mut stream = connect().ok()?;

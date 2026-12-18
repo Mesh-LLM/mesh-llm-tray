@@ -16,6 +16,7 @@ A Windows notification-area icon for a local [MeshLLM](https://github.com/Mesh-L
 - One icon per session: starting it again while one runs does nothing.
 - The second line of the menu says whether the node takes work from the mesh: sharing, paused and why, or stopped.
 - **Pause** stops the node taking work until you untick it. **Pause until I am away** does the same until nobody has touched the keyboard or mouse for the time picked under **Away after** (5, 10 or 30 minutes, 10 by default). The tray reads that idle time itself, in your session.
+- **Game mode (free the GPU)** unloads the node's models with `mesh-llm unload`, so a game gets the GPU memory back, and loads them again with `mesh-llm load` when you untick it. Models the node loads again meanwhile, after a restart for instance, are unloaded too. It also pauses the node, and works whatever the node config says.
 - **Pause on battery** (on by default) pauses while the PC runs on battery and resumes when it is plugged in again.
 
 A pause uses the node's local activity API (`PUT /api/runtime/activity/override`), which needs MeshLLM 0.81.0 or later and this in the node's `config.toml`:
@@ -55,7 +56,7 @@ Run the tests with:
 cargo test
 ```
 
-Tested on Windows 11 with MeshLLM 0.80.0: status on a CPU node, Stop and Start against the real background service. Pauses tested with MeshLLM 0.81.0 on a test node.
+Tested on Windows 11 with MeshLLM 0.80.0: status on a CPU node, Stop and Start against the real background service. Pauses and game mode tested with MeshLLM 0.81.0 on a test node.
 
 ## Feedback and contributing
 

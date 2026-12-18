@@ -4,6 +4,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+- **Game mode (free the GPU)** unloads the node's models (`mesh-llm unload`) and loads them back when it ends (`mesh-llm load`); it also pauses the node.
 - The menu shows whether the node takes work from the mesh. **Pause**, **Pause until I am away** (5, 10 or 30 minutes without keyboard or mouse input) and **Pause on battery** hold the node through its local activity API; they need MeshLLM 0.81.0 with `[runtime.activity] enabled = true` in the node config, and the menu says when that is missing. Choices are kept in `%APPDATA%\MeshLLM Tray\settings.json`.
 - Releases now carry a signed build provenance attestation (Sigstore). Check a download with `gh attestation verify mesh-llm-tray.exe --repo Mesh-LLM/mesh-llm-tray` (#3).
 - OpenSSF Scorecard runs weekly and on pushes to master; its badge is in the README (#3).
