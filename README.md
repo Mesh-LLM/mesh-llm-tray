@@ -14,9 +14,12 @@ A Windows notification-area icon for a local [MeshLLM](https://github.com/Mesh-L
 - **Stop node** runs `mesh-llm stop` with the node's own `mesh-llm.exe` (read from its `owner.json`), so an older install on `PATH` never handles a newer node. `stop` ends the service first, so it does not restart the node.
 - **Start with Windows** copies the icon to `%LOCALAPPDATA%\Programs\MeshLLM Tray\` and adds a value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` that starts that copy, the list Windows' startup apps settings show. The item is ticked only when that value starts the copy, so a value left pointing at a moved file shows unticked and ticking it repairs it.
 - One icon per session: starting it again while one runs does nothing.
-- The second line of the menu says whether the node takes work from the mesh: sharing, paused and why, or stopped.
+- The second line of the menu says whether the node takes work from the mesh: sharing, paused and why, no model loaded, or stopped.
+
+The pause items and game mode below come with the tray 0.3.0; 0.2.2 and earlier only show the status and start or stop the node.
+
 - **Pause** stops the node taking work until you untick it. **Pause until I am away** does the same until nobody has touched the keyboard or mouse for the time picked under **Away after** (5, 10 or 30 minutes, 10 by default). The tray reads that idle time itself, in your session.
-- **Game mode (free the GPU)** unloads the node's models with `mesh-llm unload`, so a game gets the GPU memory back, and loads them again with `mesh-llm load` when you untick it. Models the node loads again meanwhile, after a restart for instance, are unloaded too. It also pauses the node, and works whatever the node config says.
+- **Game mode (free the GPU)** unloads the node's models with `mesh-llm unload`, so a game gets the GPU memory back, and loads them again with `mesh-llm load` when you untick it. It asks again every minute until the node lists each model again (up to 5 tries), the menu reads "Loading models back..." meanwhile, and a failed command is written to `%TEMP%\mesh-llm-tray.log`. Models the node loads again meanwhile, after a restart for instance, are unloaded too. It also pauses the node, and works whatever the node config says.
 - **Pause on battery** (on by default) pauses while the PC runs on battery and resumes when it is plugged in again.
 
 A pause uses the node's local activity API (`PUT /api/runtime/activity/override`), which needs MeshLLM 0.81.0 or later and this in the node's `config.toml`:

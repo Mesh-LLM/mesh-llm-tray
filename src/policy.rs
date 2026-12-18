@@ -81,13 +81,14 @@ pub fn decide(inputs: Inputs) -> Decision {
 pub struct GamePlan {
     pub unload: Vec<String>,
     pub load: Vec<String>,
-    /// The models to load again when game mode ends.
+    /// The models still to see loaded again once game mode ends.
     pub remember: Vec<String>,
 }
 
 /// In game mode, unload whatever is loaded, including models the node
 /// loads again after a restart, and remember them all. Out of it, load back
-/// the remembered models that are not loaded yet, once.
+/// the remembered models, and forget each one only once the node lists it
+/// again, so a load that fails or is slow gets asked for again.
 pub fn game_plan(game_mode: bool, loaded: &[String], remembered: &[String]) -> GamePlan {
     if game_mode {
         let mut remember = remembered.to_vec();
@@ -102,17 +103,60 @@ pub fn game_plan(game_mode: bool, loaded: &[String], remembered: &[String]) -> G
             remember,
         }
     } else {
+        let missing = missing(loaded, remembered);
         GamePlan {
             unload: Vec::new(),
-            load: remembered
-                .iter()
-                .filter(|model| !loaded.contains(model))
-                .cloned()
-                .collect(),
-            remember: Vec::new(),
+            load: missing.clone(),
+            remember: missing,
         }
     }
 }
+
+/// The remembered models the node does not list yet. A model loaded from a
+/// file can come back under another name (`local-gguf/sha256-...`), so a
+/// loaded model that matches nothing remembered stands for one that is
+/// missing: when there are at least as many of those, all are back.
+fn missing(loaded: &[String], remembered: &[String]) -> Vec<String> {
+    let missing: Vec<String> = remembered
+        .iter()
+        .filter(|model| !loaded.iter().any(|name| same_model(name, model)))
+        .cloned()
+        .collect();
+    let unknown = loaded
+        .iter()
+        .filter(|name| !remembered.iter().any(|model| same_model(name, model)))
+        .count();
+    if unknown >= missing.len() {
+        Vec::new()
+    } else {
+        missing
+    }
+}
+
+/// Whether two names the node gave stand for the same model: equal once
+/// case, folders and a `.gguf` suffix are left aside, or one a shortened
+/// `sha256-` id of the other.
+fn same_model(a: &str, b: &str) -> bool {
+    fn key(name: &str) -> String {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let base = base.to_ascii_lowercase();
+        base.strip_suffix(".gguf").unwrap_or(&base).to_string()
+    }
+    let (a, b) = (key(a), key(b));
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    short.starts_with("sha256-") && short.len() >= 15 && long.starts_with(short.as_str())
+}
+
+/// After this many loads that did not bring a model back, game mode stops
+/// asking and the menu says no model is loaded.
+pub const LOAD_ATTEMPTS: u32 = 5;
 
 #[cfg(test)]
 mod tests {
@@ -225,7 +269,54 @@ mod tests {
         let plan = game_plan(false, &names(&["b"]), &names(&["a", "b"]));
         assert_eq!(plan.load, names(&["a"]));
         assert!(plan.unload.is_empty());
-        assert!(plan.remember.is_empty());
+        // Kept until the node lists it again.
+        assert_eq!(plan.remember, names(&["a"]));
+    }
+
+    #[test]
+    fn a_load_that_failed_is_asked_for_again() {
+        let first = game_plan(false, &[], &names(&["a"]));
+        assert_eq!(first.load, names(&["a"]));
+        // Next poll: still nothing loaded, so the model is still remembered.
+        let again = game_plan(false, &[], &first.remember);
+        assert_eq!(again.load, names(&["a"]));
+        assert_eq!(again.remember, names(&["a"]));
+    }
+
+    #[test]
+    fn a_model_back_in_the_runtime_is_forgotten() {
+        let plan = game_plan(false, &names(&["a", "b"]), &names(&["a", "b"]));
+        assert_eq!(plan, GamePlan::default());
+    }
+
+    #[test]
+    fn a_gguf_model_back_under_its_short_name_counts_as_back() {
+        // The only model, loaded from a file, comes back as local-gguf/sha256-...
+        let plan = game_plan(
+            false,
+            &names(&["local-gguf/sha256-0123456789ab"]),
+            &names(&["Qwen3-0.6B-Q8_0"]),
+        );
+        assert_eq!(plan, GamePlan::default());
+    }
+
+    #[test]
+    fn names_match_without_case_folders_or_suffix() {
+        assert!(same_model("Qwen3-0.6B-Q8_0", "qwen3-0.6b-q8_0.gguf"));
+        assert!(same_model("local-gguf/Qwen3-0.6B-Q8_0", "Qwen3-0.6B-Q8_0"));
+        assert!(same_model(
+            "local-gguf/sha256-0123456789ab",
+            "sha256-0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!same_model("Qwen3-0.6B-Q8_0", "Qwen3-8B-Q4_K_M"));
+        assert!(!same_model("sha256-0", "sha256-0123456789ab"));
+    }
+
+    #[test]
+    fn an_unknown_model_does_not_stand_for_two_missing_ones() {
+        let plan = game_plan(false, &names(&["other"]), &names(&["a", "b"]));
+        assert_eq!(plan.load, names(&["a", "b"]));
+        assert_eq!(plan.remember, names(&["a", "b"]));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 /// The console port `mesh-llm` serves by default.
@@ -181,23 +181,27 @@ pub fn local_models() -> Option<Vec<String>> {
 
 /// `mesh-llm unload <model>`, which frees the model's memory. The command
 /// reads the owner-control credential the node keeps for its owner.
-pub fn unload(model: &str) {
-    model_command("unload", model);
+pub fn unload(model: &str) -> Option<Child> {
+    model_command("unload", model)
 }
 
 /// `mesh-llm load <model>`. Loading can outlast the command's own wait; the
 /// node finishes it anyway.
-pub fn load(model: &str) {
-    model_command("load", model);
+pub fn load(model: &str) -> Option<Child> {
+    model_command("load", model)
 }
 
-fn model_command(verb: &str, model: &str) {
-    if let Some(exe) = mesh_llm_exe() {
-        let port = console_port().to_string();
-        let _ = hidden(exe)
-            .args([verb, model, "--port", port.as_str()])
-            .spawn();
-    }
+/// The command runs in the background; its output is piped so the caller
+/// can log why it failed.
+fn model_command(verb: &str, model: &str) -> Option<Child> {
+    let exe = mesh_llm_exe()?;
+    let port = console_port().to_string();
+    hidden(exe)
+        .args([verb, model, "--port", port.as_str()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()
 }
 
 /// One HTTP/1.1 request to the console port; the status and body.
