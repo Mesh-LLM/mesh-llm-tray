@@ -1,14 +1,15 @@
-//! The local MeshLLM node, seen from outside: whether it answers, and the
-//! commands a person would type to open, start or stop it.
+//! The local MeshLLM node, seen from outside: whether it answers, the
+//! commands a person would type to open, start or stop it, and its local
+//! activity API.
 
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// The web console `mesh-llm` serves by default.
-pub const CONSOLE_URL: &str = "http://localhost:3131";
-const CONSOLE_ADDR: ([u8; 4], u16) = ([127, 0, 0, 1], 3131);
+/// The console port `mesh-llm` serves by default.
+const DEFAULT_CONSOLE_PORT: u16 = 3131;
 /// The scheduled task `mesh-llm setup --service` installs on Windows.
 const SERVICE_TASK: &str = "mesh-llm";
 
@@ -25,11 +26,24 @@ pub enum NodeState {
 
 /// Whether the node's console accepts a connection right now.
 pub fn probe() -> NodeState {
-    let addr = SocketAddr::from(CONSOLE_ADDR);
-    match TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+    match connect() {
         Ok(_) => NodeState::Running,
         Err(_) => NodeState::Stopped,
     }
+}
+
+/// The console port: 3131, or `MESH_LLM_TRAY_CONSOLE_PORT` for a node
+/// started with another `--console` port, such as a test node.
+pub fn console_port() -> u16 {
+    std::env::var("MESH_LLM_TRAY_CONSOLE_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(DEFAULT_CONSOLE_PORT)
+}
+
+fn connect() -> std::io::Result<TcpStream> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], console_port()));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(300))
 }
 
 /// Whether setup installed the background service, so Start has something to run.
@@ -42,8 +56,9 @@ pub fn service_installed() -> bool {
 
 /// Open the console in the default browser.
 pub fn open_console() {
+    let url = format!("http://localhost:{}", console_port());
     let _ = hidden("rundll32")
-        .args(["url.dll,FileProtocolHandler", CONSOLE_URL])
+        .args(["url.dll,FileProtocolHandler", &url])
         .spawn();
 }
 
@@ -85,7 +100,7 @@ fn running_node_exe() -> Option<PathBuf> {
             let modified = std::fs::metadata(&owner).and_then(|m| m.modified()).ok()?;
             let json: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&owner).ok()?).ok()?;
-            (json.get("api_port")?.as_u64()? == u64::from(CONSOLE_ADDR.1)).then_some(())?;
+            (json.get("api_port")?.as_u64()? == u64::from(console_port())).then_some(())?;
             let exe = PathBuf::from(json.get("mesh_llm_binary")?.as_str()?);
             exe.is_file().then_some((modified, exe))
         })
@@ -107,6 +122,71 @@ fn installed_exe() -> Option<PathBuf> {
             .join("mesh-llm.exe")
     });
     on_path.chain(default).find(|candidate| candidate.is_file())
+}
+
+/// The node's admission state, from its loopback-only activity API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activity {
+    /// Someone asked the node to act as if its user were active.
+    pub held: bool,
+    /// Whether the node takes work from the mesh right now.
+    pub accepting_remote: bool,
+}
+
+/// `None` when the node does not answer or predates the activity API.
+pub fn activity() -> Option<Activity> {
+    let (status, body) = request("GET", "/api/runtime/activity", None)?;
+    let activity: serde_json::Value = (status == 200)
+        .then(|| serde_json::from_str(&body).ok())
+        .flatten()?;
+    let (status, body) = request("GET", "/api/runtime", None)?;
+    let runtime: serde_json::Value = (status == 200)
+        .then(|| serde_json::from_str(&body).ok())
+        .flatten()?;
+    Some(Activity {
+        held: activity.get("override_mode")?.as_str()? == "active",
+        accepting_remote: runtime
+            .pointer("/capabilities/accepting_remote")?
+            .as_bool()?,
+    })
+}
+
+/// Hold the node paused, or give the decision back to the node. The node
+/// pauses only when `[runtime.activity] enabled = true` in its config, and
+/// forgets the hold when it restarts, so the caller repeats it.
+pub fn set_held(held: bool) -> bool {
+    let reply = if held {
+        request("PUT", "/api/runtime/activity/override", Some("\"active\""))
+    } else {
+        request("DELETE", "/api/runtime/activity/override", None)
+    };
+    reply.is_some_and(|(status, _)| status == 200)
+}
+
+/// One HTTP/1.1 request to the console port; the status and body.
+fn request(method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+    let mut stream = connect().ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .ok()?;
+    let body = body.unwrap_or("");
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).ok()?;
+    stream.write_all(body.as_bytes()).ok()?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).ok()?;
+    parse_reply(&String::from_utf8_lossy(&reply))
+}
+
+fn parse_reply(reply: &str) -> Option<(u16, String)> {
+    let (head, body) = reply.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, body.to_string()))
 }
 
 /// A command that never flashes a console window.
@@ -132,11 +212,25 @@ mod tests {
     #[test]
     fn a_listening_console_reads_as_running() {
         // Only meaningful when 3131 is free; skip on a machine running a node.
-        let Ok(listener) = TcpListener::bind(SocketAddr::from(CONSOLE_ADDR)) else {
+        let addr = SocketAddr::from(([127, 0, 0, 1], DEFAULT_CONSOLE_PORT));
+        let Ok(listener) = TcpListener::bind(addr) else {
             return;
         };
         assert_eq!(probe(), NodeState::Running);
         drop(listener);
         assert_eq!(probe(), NodeState::Stopped);
+    }
+
+    #[test]
+    fn a_reply_splits_into_status_and_body() {
+        let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":1}";
+        assert_eq!(parse_reply(reply), Some((200, "{\"a\":1}".to_string())));
+        assert_eq!(
+            parse_reply("HTTP/1.1 503 Service Unavailable\r\n\r\n")
+                .unwrap()
+                .0,
+            503
+        );
+        assert_eq!(parse_reply("garbage"), None);
     }
 }

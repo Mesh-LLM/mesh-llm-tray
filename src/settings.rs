@@ -1,0 +1,147 @@
+//! The tray's own settings, kept in `%APPDATA%\MeshLLM Tray\settings.json`
+//! so a pause survives a restart of the tray or of Windows.
+
+use crate::policy::Pause;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Choices offered for "away after", in minutes.
+pub const AWAY_CHOICES: [u64; 3] = [5, 10, 30];
+const DEFAULT_AWAY_MINS: u64 = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub pause: Pause,
+    pub pause_on_battery: bool,
+    pub away_after_mins: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            pause: Pause::Off,
+            pause_on_battery: true,
+            away_after_mins: DEFAULT_AWAY_MINS,
+        }
+    }
+}
+
+impl Settings {
+    pub fn away_after(&self) -> Duration {
+        Duration::from_secs(self.away_after_mins * 60)
+    }
+
+    pub fn load() -> Self {
+        path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    /// True when the file was written.
+    pub fn save(&self) -> bool {
+        let Some(path) = path() else {
+            return false;
+        };
+        write(&path, &self.to_json())
+    }
+
+    /// Unknown or missing fields keep their defaults, so an older or newer
+    /// tray never fails on the file.
+    fn parse(text: &str) -> Self {
+        let mut settings = Self::default();
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return settings;
+        };
+        settings.pause = match value.get("pause").and_then(Value::as_str) {
+            Some("indefinite") => Pause::Indefinite,
+            Some("until_away") => Pause::UntilAway,
+            _ => Pause::Off,
+        };
+        if let Some(on) = value.get("pause_on_battery").and_then(Value::as_bool) {
+            settings.pause_on_battery = on;
+        }
+        if let Some(mins) = value.get("away_after_mins").and_then(Value::as_u64)
+            && AWAY_CHOICES.contains(&mins)
+        {
+            settings.away_after_mins = mins;
+        }
+        settings
+    }
+
+    fn to_json(&self) -> String {
+        let pause = match self.pause {
+            Pause::Off => "off",
+            Pause::Indefinite => "indefinite",
+            Pause::UntilAway => "until_away",
+        };
+        let value = json!({
+            "pause": pause,
+            "pause_on_battery": self.pause_on_battery,
+            "away_after_mins": self.away_after_mins,
+        });
+        serde_json::to_string_pretty(&value).unwrap_or_default()
+    }
+}
+
+fn path() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(
+        Path::new(&appdata)
+            .join("MeshLLM Tray")
+            .join("settings.json"),
+    )
+}
+
+fn write(path: &Path, text: &str) -> bool {
+    path.parent()
+        .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        && std::fs::write(path, text).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_through_json() {
+        let settings = Settings {
+            pause: Pause::UntilAway,
+            pause_on_battery: false,
+            away_after_mins: 30,
+        };
+        assert_eq!(Settings::parse(&settings.to_json()), settings);
+    }
+
+    #[test]
+    fn a_missing_or_broken_file_gives_the_defaults() {
+        assert_eq!(Settings::parse(""), Settings::default());
+        assert_eq!(Settings::parse("not json"), Settings::default());
+        assert_eq!(Settings::parse("{}"), Settings::default());
+    }
+
+    #[test]
+    fn unknown_values_fall_back_to_the_defaults() {
+        let settings = Settings::parse(r#"{"pause":"later","away_after_mins":7,"extra":1}"#);
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn defaults_pause_on_battery_and_resume_after_ten_minutes_away() {
+        let settings = Settings::default();
+        assert!(settings.pause_on_battery);
+        assert_eq!(settings.away_after(), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn saving_creates_the_folder() {
+        let dir =
+            std::env::temp_dir().join(format!("mesh-llm-tray-settings-{}", std::process::id()));
+        let file = dir.join("nested").join("settings.json");
+        assert!(write(&file, &Settings::default().to_json()));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(Settings::parse(&text), Settings::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

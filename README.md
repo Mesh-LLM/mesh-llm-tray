@@ -14,8 +14,20 @@ A Windows notification-area icon for a local [MeshLLM](https://github.com/Mesh-L
 - **Stop node** runs `mesh-llm stop` with the node's own `mesh-llm.exe` (read from its `owner.json`), so an older install on `PATH` never handles a newer node. `stop` ends the service first, so it does not restart the node.
 - **Start with Windows** copies the icon to `%LOCALAPPDATA%\Programs\MeshLLM Tray\` and adds a value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` that starts that copy, the list Windows' startup apps settings show. The item is ticked only when that value starts the copy, so a value left pointing at a moved file shows unticked and ticking it repairs it.
 - One icon per session: starting it again while one runs does nothing.
+- The second line of the menu says whether the node takes work from the mesh: sharing, paused and why, or stopped.
+- **Pause** stops the node taking work until you untick it. **Pause until I am away** does the same until nobody has touched the keyboard or mouse for the time picked under **Away after** (5, 10 or 30 minutes, 10 by default). The tray reads that idle time itself, in your session.
+- **Pause on battery** (on by default) pauses while the PC runs on battery and resumes when it is plugged in again.
 
-It only uses what a person would: the console port, the scheduled task and the `mesh-llm` command. No console window opens.
+A pause uses the node's local activity API (`PUT /api/runtime/activity/override`), which needs MeshLLM 0.81.0 or later and this in the node's `config.toml`:
+
+```toml
+[runtime.activity]
+enabled = true
+```
+
+Without it the node ignores the pause, and the menu says so. With the default `response = "pause_remote"`, a paused node stops taking work from the mesh and still answers your own requests; `response = "pause_all"` stops both. Models stay loaded during a pause. The tray repeats the pause after the node restarts, and keeps your choices in `%APPDATA%\MeshLLM Tray\settings.json`, so a pause also survives a restart of the tray. For a node on another console port, set `MESH_LLM_TRAY_CONSOLE_PORT`.
+
+It only uses what a person would: the console port and the node's local API, the scheduled task and the `mesh-llm` command. It talks to nothing but `localhost` and needs no administrator rights. No console window opens.
 
 ## Install
 
@@ -43,7 +55,7 @@ Run the tests with:
 cargo test
 ```
 
-Tested on Windows 11 with MeshLLM 0.80.0: status on a CPU node, Stop and Start against the real background service.
+Tested on Windows 11 with MeshLLM 0.80.0: status on a CPU node, Stop and Start against the real background service. Pauses tested with MeshLLM 0.81.0 on a test node.
 
 ## Feedback and contributing
 
