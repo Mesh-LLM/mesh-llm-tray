@@ -36,7 +36,17 @@ To update, quit the running icon from its menu, run the new version and tick **S
 cargo build --release
 ```
 
+Run the tests with:
+
+```bash
+cargo test
+```
+
 Tested on Windows 11 with MeshLLM 0.80.0: status on a CPU node, Stop and Start against the real background service.
+
+## Feedback and contributing
+
+Report bugs and suggest features in [GitHub issues](https://github.com/Mesh-LLM/mesh-llm-tray/issues). For a security problem, follow [SECURITY.md](SECURITY.md) instead of opening an issue. Changes are welcome as pull requests; [CONTRIBUTING.md](CONTRIBUTING.md) explains the requirements, and [CHANGELOG.md](CHANGELOG.md) lists what changed in each release.
 
 ## Licence
 

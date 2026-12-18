@@ -1,0 +1,32 @@
+# Changelog
+
+Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https://semver.org/) and each one is a `vX.Y.Z` tag with a [GitHub release](https://github.com/Mesh-LLM/mesh-llm-tray/releases).
+
+## Unreleased
+
+- Releases now carry a signed build provenance attestation (Sigstore). Check a download with `gh attestation verify mesh-llm-tray.exe --repo Mesh-LLM/mesh-llm-tray` (#3).
+- OpenSSF Scorecard runs weekly and on pushes to master; its badge is in the README (#3).
+- SECURITY.md explains how to report a vulnerability privately (#4).
+- Dependabot keeps the Cargo and GitHub Actions dependencies up to date, and CodeQL analyses the Rust code and the workflows on every push and pull request (#4).
+- Updated dependencies: tray-icon 0.28, tao 0.38, muda 0.22, serde_json and url (#4).
+- Added CONTRIBUTING.md and this changelog; the README explains how to report bugs and contribute.
+
+## 0.2.2 (2026-12-12)
+
+- First automatic release, for mesh-llm v0.81.0. A daily job now checks for a new mesh-llm release, bumps the tray's patch version, records the mesh-llm version in `MESH_VERSION`, then builds, tests and publishes the exe (#2).
+- CI runs `cargo test` and a smoke test that starts the release exe and checks it stays up (#2).
+- No change to the app itself.
+
+## 0.2.1 (2026-12-12)
+
+- The exe and its `.sha256` are now built and published by GitHub Actions on Windows when a `vX.Y.Z` tag is pushed, instead of by hand. Pushes and pull requests build the exe as a workflow artifact (#1).
+- No change to the app itself.
+
+## 0.2.0 (2026-11-29)
+
+First release from the Mesh-LLM organization, built from 4b308f9.
+
+- **Start with Windows** copies the icon to `%LOCALAPPDATA%\Programs\MeshLLM Tray` and starts that copy, so the downloaded file can be deleted.
+- The item is ticked only when the startup value really starts that copy; ticking it again repairs a value left pointing elsewhere.
+- Only one icon runs per session.
+- Tested on Windows 11 with MeshLLM 0.80.0.
