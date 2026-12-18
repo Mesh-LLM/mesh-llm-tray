@@ -68,10 +68,16 @@ struct Shown {
     /// When game mode last asked the node to unload, so a slow unload is
     /// not asked for again on every poll.
     unloading_since: Option<Instant>,
+    /// When game mode last asked the node to load its models back, and how
+    /// many times it asked since they went missing.
+    loading_since: Option<Instant>,
+    load_attempts: u32,
 }
 
 /// How long an unload may take before game mode asks again.
 const UNLOAD_RETRY: Duration = Duration::from_secs(30);
+/// How long a load may take before game mode asks again.
+const LOAD_RETRY: Duration = Duration::from_secs(60);
 
 fn main() {
     // Released when the process ends: the event loop below never returns.
@@ -122,6 +128,8 @@ fn main() {
         // An override still set by an earlier run is the tray's to lift.
         held: true,
         unloading_since: None,
+        loading_since: None,
+        load_attempts: 0,
     };
     // A fixed deadline: events that wake the loop in between must not push
     // the next probe back, or a busy desktop would never refresh the icon.
@@ -273,10 +281,12 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
         }
         shown.held = want;
     }
-    if running {
-        game_mode(settings, shown);
-    }
-    let activity_label = activity_label(decision.hold, activity);
+    let local = if running {
+        game_mode(settings, shown)
+    } else {
+        Local::Unknown
+    };
+    let activity_label = activity_label(decision.hold, activity, local);
     items.activity.set_text(&activity_label);
 
     if shown.state != Some(state) {
@@ -294,12 +304,23 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
     }
 }
 
-/// Unload the node's models in game mode, load them back after it.
-fn game_mode(settings: &mut Settings, shown: &mut Shown) {
+/// What the tray knows of the node's own models, for the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Local {
+    Unknown,
+    /// Game mode is over and its models are not all back yet.
+    LoadingBack,
+    NoModel,
+    Loaded,
+}
+
+/// Unload the node's models in game mode, load them back after it, and ask
+/// again until the node lists them.
+fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
     let Some(loaded) = node::local_models() else {
-        return;
+        return Local::Unknown;
     };
-    let plan = policy::game_plan(settings.game_mode, &loaded, &settings.game_models);
+    let mut plan = policy::game_plan(settings.game_mode, &loaded, &settings.game_models);
     if plan.unload.is_empty() {
         shown.unloading_since = None;
     } else if shown
@@ -308,24 +329,78 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) {
     {
         for model in &plan.unload {
             log(&format!("game mode: unloading {model}"));
-            node::unload(model);
+            run_logged("unload", model, node::unload(model));
         }
         shown.unloading_since = Some(Instant::now());
     }
-    for model in &plan.load {
-        log(&format!("game mode over: loading {model}"));
-        node::load(model);
+    if plan.load.is_empty() {
+        shown.loading_since = None;
+        shown.load_attempts = 0;
+    } else if shown.load_attempts >= policy::LOAD_ATTEMPTS {
+        log(&format!(
+            "game mode over: {} still not loaded after {} tries, giving up",
+            plan.load.join(", "),
+            shown.load_attempts
+        ));
+        plan.remember.clear();
+        shown.loading_since = None;
+        shown.load_attempts = 0;
+    } else if shown
+        .loading_since
+        .is_none_or(|since| since.elapsed() >= LOAD_RETRY)
+    {
+        for model in &plan.load {
+            log(&format!("game mode over: loading {model}"));
+            run_logged("load", model, node::load(model));
+        }
+        shown.loading_since = Some(Instant::now());
+        shown.load_attempts += 1;
     }
+    let loading_back = !plan.remember.is_empty() && !settings.game_mode;
     if plan.remember != settings.game_models {
         settings.game_models = plan.remember;
         if !settings.save() {
             log("settings: could not save");
         }
     }
+    if loading_back {
+        Local::LoadingBack
+    } else if loaded.is_empty() {
+        Local::NoModel
+    } else {
+        Local::Loaded
+    }
+}
+
+/// Log how a `mesh-llm load` or `unload` ended, without blocking the loop.
+fn run_logged(verb: &'static str, model: &str, child: Option<std::process::Child>) {
+    let Some(child) = child else {
+        log(&format!("{verb} {model}: mesh-llm could not be started"));
+        return;
+    };
+    let model = model.to_string();
+    std::thread::spawn(move || match child.wait_with_output() {
+        Ok(output) if output.status.success() => log(&format!("{verb} {model}: done")),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout
+            } else {
+                stderr
+            };
+            log(&format!(
+                "{verb} {model}: failed ({}): {}",
+                output.status,
+                detail.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        }
+        Err(error) => log(&format!("{verb} {model}: {error}")),
+    });
 }
 
 /// The second line of the menu: whether the node takes work from the mesh.
-fn activity_label(hold: Option<Reason>, activity: Option<Activity>) -> String {
+fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local) -> String {
     match (hold, activity) {
         (
             Some(reason),
@@ -337,6 +412,8 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>) -> String {
             "Pause not applied: set [runtime.activity] enabled = true in the node config".into()
         }
         (Some(reason), _) => reason.label().into(),
+        (None, Some(_)) if local == Local::LoadingBack => "Loading models back...".into(),
+        (None, Some(_)) if local == Local::NoModel => "Not sharing: no model loaded".into(),
         (
             None,
             Some(Activity {
@@ -377,21 +454,47 @@ mod tests {
 
     #[test]
     fn the_menu_says_whether_the_node_shares() {
-        assert_eq!(activity_label(None, Some(SHARING)), "Sharing with the mesh");
-        assert_eq!(activity_label(None, None), "Not sharing");
+        let loaded = Local::Loaded;
         assert_eq!(
-            activity_label(Some(Reason::OnBattery), Some(PAUSED)),
+            activity_label(None, Some(SHARING), loaded),
+            "Sharing with the mesh"
+        );
+        assert_eq!(activity_label(None, None, loaded), "Not sharing");
+        assert_eq!(
+            activity_label(Some(Reason::OnBattery), Some(PAUSED), loaded),
             "Paused on battery"
         );
     }
 
     #[test]
+    fn the_menu_does_not_claim_sharing_without_a_model() {
+        assert_eq!(
+            activity_label(None, Some(SHARING), Local::LoadingBack),
+            "Loading models back..."
+        );
+        assert_eq!(
+            activity_label(None, Some(SHARING), Local::NoModel),
+            "Not sharing: no model loaded"
+        );
+        // A node that does not answer the runtime API keeps the old line.
+        assert_eq!(
+            activity_label(None, Some(SHARING), Local::Unknown),
+            "Sharing with the mesh"
+        );
+        // Game mode itself still reads as game mode.
+        assert_eq!(
+            activity_label(Some(Reason::GameMode), Some(SHARING), Local::NoModel),
+            "Game mode: models unloaded"
+        );
+    }
+
+    #[test]
     fn a_pause_the_node_ignores_points_at_its_config() {
-        let label = activity_label(Some(Reason::Paused), Some(SHARING));
+        let label = activity_label(Some(Reason::Paused), Some(SHARING), Local::Loaded);
         assert!(label.contains("[runtime.activity]"), "{label}");
         // Game mode unloads the models whatever the config says.
         assert_eq!(
-            activity_label(Some(Reason::GameMode), Some(SHARING)),
+            activity_label(Some(Reason::GameMode), Some(SHARING), Local::Loaded),
             "Game mode: models unloaded"
         );
     }

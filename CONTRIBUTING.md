@@ -21,7 +21,7 @@ Do not open a public issue. Follow [SECURITY.md](SECURITY.md), which uses GitHub
 
 1. Fork the repository and create a branch from `master`.
 2. Make your change and open a pull request against `master`. Explain what it changes and how you tested it on Windows.
-3. A maintainer reviews it. Pull requests are squash-merged once CI is green and the review is approved.
+3. Every change goes through a pull request, and `master` only takes it once CI is green. The maintainer reviews outside contributions before merging them; pull requests are squash-merged.
 
 Requirements for every pull request:
 
