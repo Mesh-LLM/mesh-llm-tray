@@ -42,6 +42,6 @@ cargo test
 
 ## Versions and releases
 
-The project follows [Semantic Versioning](https://semver.org/). Each release is a git tag `vX.Y.Z` that matches the `version` in `Cargo.toml`, and the release workflow publishes the exe, its `.sha256` and a signed provenance attestation from that tag. When mesh-llm publishes a new release, a scheduled job bumps the patch version and releases the tray automatically.
+The project follows [Semantic Versioning](https://semver.org/). Each release is a git tag `vX.Y.Z` that matches the `version` in `Cargo.toml`, and the release workflow publishes the exe, its `.sha256` and a signed provenance attestation from that tag. When mesh-llm publishes a new release, a scheduled job bumps the patch version and opens a pull request; merging it to `master` tags and releases the tray. Any push to `master` that brings a version with no tag yet releases the same way.
 
 Notable changes are recorded in [CHANGELOG.md](CHANGELOG.md). If your change matters to users, add a line under **Unreleased**.

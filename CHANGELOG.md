@@ -11,6 +11,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 - Updated dependencies: tray-icon 0.28, tao 0.38, muda 0.22, serde_json and url (#4).
 - Added CONTRIBUTING.md and this changelog; the README explains how to report bugs and contribute.
 - CI fails on unformatted code (`cargo fmt --check`) and on any clippy warning (`cargo clippy --all-targets -- -D warnings`).
+- The daily release job no longer pushes to `master`: it opens a pull request with the version bump, and merging it creates the tag and the release.
 
 ## 0.2.2 (2026-12-12)
 

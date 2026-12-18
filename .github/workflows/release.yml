@@ -1,7 +1,8 @@
 name: Release
 
 # Builds mesh-llm-tray.exe on Windows and publishes it with its .sha256.
-# Push a tag vX.Y.Z (matching Cargo.toml) to release; on master it only builds.
+# Releases when a push to master brings a Cargo.toml version that has no tag
+# yet, or when a tag vX.Y.Z (matching Cargo.toml) is pushed.
 on:
   push:
     branches: [master]
@@ -16,21 +17,20 @@ permissions:
 
 jobs:
   # On schedule: if mesh-llm has a release newer than MESH_VERSION, bump the
-  # tray's patch version, record the mesh version, commit and tag. Tags pushed
-  # with GITHUB_TOKEN start no workflow, so the windows job publishes here.
+  # tray's patch version, record the mesh version on a release/vX.Y.Z branch
+  # and open a pull request. Merging it releases (see the windows job).
   bump:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write # push the release branch
+      pull-requests: write # open the pull request
+      actions: write # start CI on the release branch
     env:
       GH_TOKEN: ${{ github.token }}
-    outputs:
-      tag: ${{ steps.bump.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - id: bump
-        run: |
+      - run: |
           set -euo pipefail
           mesh="$(gh api repos/Mesh-LLM/mesh-llm/releases/latest -q .tag_name)"
           if [ "$(cat MESH_VERSION 2>/dev/null || true)" = "$mesh" ]; then
@@ -41,12 +41,22 @@ jobs:
           sed -i "0,/^version = \"$old\"/s//version = \"$new\"/" Cargo.toml
           sed -i "/^name = \"mesh-llm-tray\"/{n;s/^version = \"$old\"/version = \"$new\"/}" Cargo.lock
           echo "$mesh" > MESH_VERSION
+          branch="release/v$new"
+          title="Release $new for mesh-llm $mesh"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Release $new for mesh-llm $mesh"
-          git tag "v$new"
-          git push origin HEAD "v$new"
-          echo "tag=v$new" >> "$GITHUB_OUTPUT"
+          git switch -c "$branch"
+          git commit -am "$title"
+          git push --force origin "$branch"
+          if [ -z "$(gh pr list --head "$branch" --state open --json number -q '.[].number')" ]; then
+            gh pr create --base master --head "$branch" --title "$title" \
+              --body "mesh-llm $mesh is out. Merging this releases the tray v$new."
+          else
+            gh pr edit "$branch" --title "$title"
+          fi
+          # Pushes made with GITHUB_TOKEN start no workflow: run CI on the
+          # branch so the pull request gets its checks.
+          gh workflow run release.yml --ref "$branch"
 
   # Formatting and clippy, warnings as errors. Not on the daily schedule,
   # which only checks for a new mesh-llm release.
@@ -63,8 +73,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
 
   windows:
-    needs: bump
-    if: always() && (needs.bump.result == 'skipped' || needs.bump.outputs.tag != '')
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -78,8 +87,29 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ needs.bump.outputs.tag || github.ref }}
+      # Release on a vX.Y.Z tag push, or on a push to master whose Cargo.toml
+      # version has no tag yet (a merged release pull request).
+      - id: release
+        name: Decide whether to release
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          release=false
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "v$version" = "$GITHUB_REF_NAME"
+            release=true
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/master ]; then
+            rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null || rc=$?
+            case "$rc" in
+              0) ;;
+              2) release=true ;;
+              *) echo "cannot list tags (git exit $rc)"; exit 1 ;;
+            esac
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version $version, release: $release"
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
       - run: cargo test --locked
       - run: cargo build --locked --release
@@ -102,18 +132,16 @@ jobs:
           path: dist/*
           if-no-files-found: error
       - name: Attest build provenance
-        if: startsWith(github.ref, 'refs/tags/v') || needs.bump.outputs.tag != ''
+        if: steps.release.outputs.release == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/mesh-llm-tray.exe
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v') || needs.bump.outputs.tag != ''
+        if: steps.release.outputs.release == 'true'
         env:
-          TAG: ${{ needs.bump.outputs.tag || github.ref_name }}
+          TAG: ${{ steps.release.outputs.tag }}
+        # Creates the tag on this commit when it does not exist yet.
         run: |
           set -euo pipefail
-          GITHUB_REF_NAME="$TAG"
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          test "v$version" = "$GITHUB_REF_NAME"
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes \
             dist/mesh-llm-tray.exe dist/mesh-llm-tray.exe.sha256
