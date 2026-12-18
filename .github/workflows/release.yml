@@ -48,6 +48,20 @@ jobs:
           git push origin HEAD "v$new"
           echo "tag=v$new" >> "$GITHUB_OUTPUT"
 
+  # Formatting and clippy, warnings as errors. Not on the daily schedule,
+  # which only checks for a new mesh-llm release.
+  lint:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
   windows:
     needs: bump
     if: always() && (needs.bump.result == 'skipped' || needs.bump.outputs.tag != '')
