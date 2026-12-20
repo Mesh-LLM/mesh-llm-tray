@@ -14,6 +14,10 @@ const DEFAULT_AWAY_MINS: u64 = 10;
 pub struct Settings {
     pub pause: Pause,
     pub game_mode: bool,
+    /// Start game mode when another program keeps the GPU busy.
+    pub auto_game_mode: bool,
+    /// The tray started the current game mode, so it ends it too.
+    pub game_mode_by_tray: bool,
     /// Models game mode unloaded, to load back when it ends.
     pub game_models: Vec<String>,
     pub pause_on_battery: bool,
@@ -25,6 +29,8 @@ impl Default for Settings {
         Self {
             pause: Pause::Off,
             game_mode: false,
+            auto_game_mode: false,
+            game_mode_by_tray: false,
             game_models: Vec::new(),
             pause_on_battery: true,
             away_after_mins: DEFAULT_AWAY_MINS,
@@ -65,6 +71,10 @@ impl Settings {
             _ => Pause::Off,
         };
         settings.game_mode = value.get("game_mode").and_then(Value::as_bool) == Some(true);
+        settings.auto_game_mode =
+            value.get("auto_game_mode").and_then(Value::as_bool) == Some(true);
+        settings.game_mode_by_tray = settings.game_mode
+            && value.get("game_mode_by_tray").and_then(Value::as_bool) == Some(true);
         if let Some(models) = value.get("game_models").and_then(Value::as_array) {
             settings.game_models = models
                 .iter()
@@ -91,6 +101,8 @@ impl Settings {
         let value = json!({
             "pause": pause,
             "game_mode": self.game_mode,
+            "auto_game_mode": self.auto_game_mode,
+            "game_mode_by_tray": self.game_mode_by_tray,
             "game_models": self.game_models,
             "pause_on_battery": self.pause_on_battery,
             "away_after_mins": self.away_after_mins,
@@ -123,6 +135,8 @@ mod tests {
         let settings = Settings {
             pause: Pause::UntilAway,
             game_mode: true,
+            auto_game_mode: true,
+            game_mode_by_tray: true,
             game_models: vec!["Qwen3-8B-Q4_K_M".into()],
             pause_on_battery: false,
             away_after_mins: 30,
@@ -148,6 +162,17 @@ mod tests {
         let settings = Settings::default();
         assert!(settings.pause_on_battery);
         assert_eq!(settings.away_after(), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn automatic_game_mode_is_off_until_asked_for() {
+        assert!(!Settings::default().auto_game_mode);
+        // An older file without the keys keeps game mode as the user's own.
+        let settings = Settings::parse(r#"{"game_mode":true}"#);
+        assert!(settings.game_mode && !settings.game_mode_by_tray);
+        // "Started by the tray" means nothing once game mode is over.
+        let settings = Settings::parse(r#"{"game_mode":false,"game_mode_by_tray":true}"#);
+        assert!(!settings.game_mode_by_tray);
     }
 
     #[test]

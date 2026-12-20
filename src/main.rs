@@ -7,6 +7,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod autostart;
+mod gpu;
 mod host;
 mod icon;
 mod node;
@@ -15,7 +16,7 @@ mod settings;
 mod single_instance;
 
 use node::{Activity, NodeState};
-use policy::{Inputs, Pause, Reason};
+use policy::{AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason};
 use settings::{AWAY_CHOICES, Settings};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
@@ -36,6 +37,7 @@ struct Items {
     start: MenuItem,
     stop: MenuItem,
     game_mode: CheckMenuItem,
+    auto_game: CheckMenuItem,
     pause: CheckMenuItem,
     until_away: CheckMenuItem,
     on_battery: CheckMenuItem,
@@ -49,6 +51,7 @@ impl Items {
     /// Make the ticks match the settings, whatever the click toggled.
     fn show(&self, settings: &Settings) {
         self.game_mode.set_checked(settings.game_mode);
+        self.auto_game.set_checked(settings.auto_game_mode);
         self.pause.set_checked(settings.pause == Pause::Indefinite);
         self.until_away
             .set_checked(settings.pause == Pause::UntilAway);
@@ -72,6 +75,13 @@ struct Shown {
     /// many times it asked since they went missing.
     loading_since: Option<Instant>,
     load_attempts: u32,
+    gpu: gpu::Monitor,
+    /// Whether another program kept the GPU busy on the last readings, and
+    /// since when.
+    gpu_since: Option<(bool, Instant)>,
+    /// False after the user ended an automatic game mode by hand, until the
+    /// GPU goes quiet.
+    auto_armed: bool,
 }
 
 /// How long an unload may take before game mode asks again.
@@ -109,6 +119,7 @@ fn main() {
         start: MenuItem::new("Start node", false, None),
         stop: MenuItem::new("Stop node", false, None),
         game_mode: CheckMenuItem::new("Game mode (free the GPU)", true, false, None),
+        auto_game: CheckMenuItem::new("Game mode when a game uses the GPU", true, false, None),
         pause: CheckMenuItem::new("Pause", true, false, None),
         until_away: CheckMenuItem::new("Pause until I am away", true, false, None),
         on_battery: CheckMenuItem::new("Pause on battery", true, false, None),
@@ -130,6 +141,9 @@ fn main() {
         unloading_since: None,
         loading_since: None,
         load_attempts: 0,
+        gpu: gpu::Monitor::default(),
+        gpu_since: None,
+        auto_armed: true,
     };
     // A fixed deadline: events that wake the loop in between must not push
     // the next probe back, or a busy desktop would never refresh the icon.
@@ -153,6 +167,7 @@ fn main() {
                     &items.stop,
                     &PredefinedMenuItem::separator(),
                     &items.game_mode,
+                    &items.auto_game,
                     &items.pause,
                     &items.until_away,
                     &items.on_battery,
@@ -191,6 +206,10 @@ fn main() {
                     *control_flow = ControlFlow::Exit;
                     return;
                 } else if let Some(changed) = pick(&event, &items, &settings) {
+                    if settings.game_mode_by_tray && !changed.game_mode {
+                        // The user ended it while the game may still run.
+                        shown.auto_armed = false;
+                    }
                     settings = changed;
                     if !settings.save() {
                         log("settings: could not save");
@@ -216,6 +235,10 @@ fn pick(event: &MenuEvent, items: &Items, settings: &Settings) -> Option<Setting
     };
     if event.id == items.game_mode.id() {
         next.game_mode = !settings.game_mode;
+        // Whichever way, game mode is now the user's.
+        next.game_mode_by_tray = false;
+    } else if event.id == items.auto_game.id() {
+        next.auto_game_mode = !settings.auto_game_mode;
     } else if event.id == items.pause.id() {
         next.pause = toggle(Pause::Indefinite);
     } else if event.id == items.until_away.id() {
@@ -252,6 +275,7 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
     };
     items.status.set_text(label);
 
+    auto_game_mode(items, settings, shown);
     let decision = policy::decide(Inputs {
         pause: settings.pause,
         game_mode: settings.game_mode,
@@ -312,6 +336,68 @@ enum Local {
     LoadingBack,
     NoModel,
     Loaded,
+}
+
+/// Start game mode when a game keeps the GPU busy, and end it once the GPU
+/// is quiet again, if the user ticked the option.
+fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
+    if !settings.auto_game_mode && !settings.game_mode_by_tray {
+        shown.gpu_since = None;
+        return;
+    }
+    let now = Instant::now();
+    let mut program = None;
+    let gpu = match shown.gpu.busiest() {
+        Ok(busy) => {
+            let is_busy = busy.is_some();
+            if shown
+                .gpu_since
+                .is_none_or(|(was_busy, _)| was_busy != is_busy)
+            {
+                shown.gpu_since = Some((is_busy, now));
+            }
+            if !is_busy {
+                shown.auto_armed = true;
+            }
+            program = busy.map(|busy| busy.program);
+            let since = shown.gpu_since.map_or(Duration::ZERO, |(_, at)| now - at);
+            Some(if is_busy {
+                Gpu::BusyFor(since)
+            } else {
+                Gpu::QuietFor(since)
+            })
+        }
+        Err(()) => {
+            shown.gpu_since = None;
+            None
+        }
+    };
+    match policy::auto_game(AutoInputs {
+        enabled: settings.auto_game_mode,
+        game_mode: settings.game_mode,
+        started_by_tray: settings.game_mode_by_tray,
+        armed: shown.auto_armed,
+        gpu,
+    }) {
+        AutoStep::Stay => return,
+        AutoStep::Start => {
+            log(&format!(
+                "{} keeps the GPU busy: game mode starts",
+                program.as_deref().unwrap_or("a program")
+            ));
+            settings.game_mode = true;
+            settings.game_mode_by_tray = true;
+        }
+        AutoStep::End => {
+            log("the GPU is free again: game mode ends");
+            settings.game_mode = false;
+            settings.game_mode_by_tray = false;
+        }
+    }
+    if !settings.save() {
+        log("settings: could not save");
+    }
+    items.show(settings);
 }
 
 /// Unload the node's models in game mode, load them back after it, and ask

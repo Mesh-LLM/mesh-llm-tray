@@ -4,6 +4,8 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+- **Game mode when a game uses the GPU** (off by default): game mode starts by itself when another program keeps the GPU busy, and ends a minute after the GPU is quiet again if the tray started it.
+
 ## 0.3.0 (2026-12-18)
 
 - Game mode keeps a model to load back until the node lists it again, asks again every minute (up to 5 tries), logs why `mesh-llm load` or `unload` failed, and the menu says "Loading models back..." or "Not sharing: no model loaded" instead of "Sharing with the mesh".
