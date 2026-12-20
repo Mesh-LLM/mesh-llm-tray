@@ -167,8 +167,9 @@ pub const LOAD_ATTEMPTS: u32 = 5;
 /// mode starts: two polls, so a loading screen or a short benchmark spike in
 /// a browser does not unload the models.
 pub const AUTO_GAME_AFTER: Duration = Duration::from_secs(6);
-/// How long the GPU must stay quiet before automatic game mode ends: a game
-/// between two matches or in a menu must not reload the models.
+/// How long the GPU must stay quiet before automatic game mode ends, unless
+/// the settings say otherwise: a game between two matches or in a menu must
+/// not reload the models.
 pub const AUTO_GAME_QUIET: Duration = Duration::from_secs(60);
 
 /// What the tray knows for automatic game mode on one poll.
@@ -185,6 +186,14 @@ pub struct AutoInputs {
     /// The GPU reading: how long another program has kept it busy, or how
     /// long it has been quiet. `None` when it could not be read.
     pub gpu: Option<Gpu>,
+    /// A game is running for sure: a program from a game library, or a
+    /// game in exclusive full screen. It starts game mode at once, before
+    /// the game fills the GPU memory, and keeps it on while the game runs,
+    /// even when the GPU is quiet in a menu.
+    pub game_running: bool,
+    /// How long the GPU must stay quiet, with no game running, before an
+    /// automatic game mode ends.
+    pub quiet_after: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,15 +220,20 @@ pub fn auto_game(inputs: AutoInputs) -> AutoStep {
         if !inputs.enabled {
             return AutoStep::End;
         }
+        if inputs.game_running {
+            return AutoStep::Stay;
+        }
         return match inputs.gpu {
-            Some(Gpu::QuietFor(quiet)) if quiet >= AUTO_GAME_QUIET => AutoStep::End,
+            Some(Gpu::QuietFor(quiet)) if quiet >= inputs.quiet_after => AutoStep::End,
             _ => AutoStep::Stay,
         };
     }
+    if !inputs.enabled || !inputs.armed {
+        return AutoStep::Stay;
+    }
     match inputs.gpu {
-        Some(Gpu::BusyFor(busy)) if inputs.enabled && inputs.armed && busy >= AUTO_GAME_AFTER => {
-            AutoStep::Start
-        }
+        _ if inputs.game_running => AutoStep::Start,
+        Some(Gpu::BusyFor(busy)) if busy >= AUTO_GAME_AFTER => AutoStep::Start,
         _ => AutoStep::Stay,
     }
 }
@@ -420,6 +434,8 @@ mod auto_game_tests {
             started_by_tray: false,
             armed: true,
             gpu: Some(Gpu::QuietFor(Duration::ZERO)),
+            game_running: false,
+            quiet_after: AUTO_GAME_QUIET,
         }
     }
 
@@ -490,6 +506,69 @@ mod auto_game_tests {
                 ..manual
             }),
             AutoStep::Stay
+        );
+    }
+
+    #[test]
+    fn a_game_from_a_library_starts_game_mode_at_once() {
+        let i = AutoInputs {
+            game_running: true,
+            gpu: Some(Gpu::QuietFor(600 * SEC)),
+            ..off()
+        };
+        assert_eq!(auto_game(i), AutoStep::Start);
+        // Even when the GPU cannot be read.
+        assert_eq!(auto_game(AutoInputs { gpu: None, ..i }), AutoStep::Start);
+    }
+
+    #[test]
+    fn a_running_game_does_not_start_game_mode_when_off_or_disarmed() {
+        let i = AutoInputs {
+            game_running: true,
+            ..off()
+        };
+        assert_eq!(
+            auto_game(AutoInputs {
+                enabled: false,
+                ..i
+            }),
+            AutoStep::Stay
+        );
+        assert_eq!(auto_game(AutoInputs { armed: false, ..i }), AutoStep::Stay);
+    }
+
+    #[test]
+    fn a_game_quiet_in_its_menu_keeps_game_mode_on() {
+        let i = AutoInputs {
+            game_running: true,
+            gpu: Some(Gpu::QuietFor(3600 * SEC)),
+            ..running()
+        };
+        assert_eq!(auto_game(i), AutoStep::Stay);
+        // Once it exits, the quiet delay applies.
+        assert_eq!(
+            auto_game(AutoInputs {
+                game_running: false,
+                ..i
+            }),
+            AutoStep::End
+        );
+    }
+
+    #[test]
+    fn the_quiet_delay_comes_from_the_settings() {
+        let i = AutoInputs {
+            quiet_after: 300 * SEC,
+            gpu: Some(Gpu::QuietFor(AUTO_GAME_QUIET)),
+            ..running()
+        };
+        assert_eq!(auto_game(i), AutoStep::Stay);
+        assert_eq!(
+            auto_game(AutoInputs {
+                gpu: Some(Gpu::QuietFor(300 * SEC)),
+                ..i
+            }),
+            AutoStep::End
         );
     }
 

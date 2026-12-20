@@ -9,6 +9,9 @@ use std::time::Duration;
 /// Choices offered for "away after", in minutes.
 pub const AWAY_CHOICES: [u64; 3] = [5, 10, 30];
 const DEFAULT_AWAY_MINS: u64 = 10;
+/// Bounds for `game_quiet_secs`, the quiet time before an automatic game
+/// mode ends; a value outside them keeps the default.
+const GAME_QUIET_SECS: std::ops::RangeInclusive<u64> = 10..=3600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -20,6 +23,9 @@ pub struct Settings {
     pub game_mode_by_tray: bool,
     /// Models game mode unloaded, to load back when it ends.
     pub game_models: Vec<String>,
+    /// Seconds the GPU must stay quiet, with no game running, before an
+    /// automatic game mode ends. Only set by editing the file.
+    pub game_quiet_secs: u64,
     pub pause_on_battery: bool,
     pub away_after_mins: u64,
 }
@@ -32,6 +38,7 @@ impl Default for Settings {
             auto_game_mode: false,
             game_mode_by_tray: false,
             game_models: Vec::new(),
+            game_quiet_secs: crate::policy::AUTO_GAME_QUIET.as_secs(),
             pause_on_battery: true,
             away_after_mins: DEFAULT_AWAY_MINS,
         }
@@ -41,6 +48,10 @@ impl Default for Settings {
 impl Settings {
     pub fn away_after(&self) -> Duration {
         Duration::from_secs(self.away_after_mins * 60)
+    }
+
+    pub fn game_quiet(&self) -> Duration {
+        Duration::from_secs(self.game_quiet_secs)
     }
 
     pub fn load() -> Self {
@@ -81,6 +92,11 @@ impl Settings {
                 .filter_map(|model| Some(model.as_str()?.to_string()))
                 .collect();
         }
+        if let Some(secs) = value.get("game_quiet_secs").and_then(Value::as_u64)
+            && GAME_QUIET_SECS.contains(&secs)
+        {
+            settings.game_quiet_secs = secs;
+        }
         if let Some(on) = value.get("pause_on_battery").and_then(Value::as_bool) {
             settings.pause_on_battery = on;
         }
@@ -104,6 +120,7 @@ impl Settings {
             "auto_game_mode": self.auto_game_mode,
             "game_mode_by_tray": self.game_mode_by_tray,
             "game_models": self.game_models,
+            "game_quiet_secs": self.game_quiet_secs,
             "pause_on_battery": self.pause_on_battery,
             "away_after_mins": self.away_after_mins,
         });
@@ -138,6 +155,7 @@ mod tests {
             auto_game_mode: true,
             game_mode_by_tray: true,
             game_models: vec!["Qwen3-8B-Q4_K_M".into()],
+            game_quiet_secs: 300,
             pause_on_battery: false,
             away_after_mins: 30,
         };
@@ -173,6 +191,24 @@ mod tests {
         // "Started by the tray" means nothing once game mode is over.
         let settings = Settings::parse(r#"{"game_mode":false,"game_mode_by_tray":true}"#);
         assert!(!settings.game_mode_by_tray);
+    }
+
+    #[test]
+    fn the_game_quiet_delay_is_a_minute_unless_the_file_says_otherwise() {
+        assert_eq!(Settings::default().game_quiet(), Duration::from_secs(60));
+        assert_eq!(
+            Settings::parse(r#"{"game_quiet_secs":300}"#).game_quiet_secs,
+            300
+        );
+        // Out of bounds keeps the default.
+        assert_eq!(
+            Settings::parse(r#"{"game_quiet_secs":2}"#).game_quiet_secs,
+            60
+        );
+        assert_eq!(
+            Settings::parse(r#"{"game_quiet_secs":86400}"#).game_quiet_secs,
+            60
+        );
     }
 
     #[test]

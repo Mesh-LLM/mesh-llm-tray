@@ -7,6 +7,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod autostart;
+mod games;
 mod gpu;
 mod host;
 mod icon;
@@ -346,10 +347,13 @@ fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
         return;
     }
     let now = Instant::now();
-    let mut program = None;
+    let game = games::running_game();
+    let mut program = game.clone();
     let gpu = match shown.gpu.busiest() {
         Ok(busy) => {
-            let is_busy = busy.is_some();
+            // A running game counts as a busy GPU, so the quiet delay only
+            // starts once it has exited.
+            let is_busy = busy.is_some() || game.is_some();
             if shown
                 .gpu_since
                 .is_none_or(|(was_busy, _)| was_busy != is_busy)
@@ -359,7 +363,9 @@ fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
             if !is_busy {
                 shown.auto_armed = true;
             }
-            program = busy.map(|busy| busy.program);
+            if program.is_none() {
+                program = busy.map(|busy| busy.program);
+            }
             let since = shown.gpu_since.map_or(Duration::ZERO, |(_, at)| now - at);
             Some(if is_busy {
                 Gpu::BusyFor(since)
@@ -378,12 +384,19 @@ fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
         started_by_tray: settings.game_mode_by_tray,
         armed: shown.auto_armed,
         gpu,
+        game_running: game.is_some(),
+        quiet_after: settings.game_quiet(),
     }) {
         AutoStep::Stay => return,
         AutoStep::Start => {
             log(&format!(
-                "{} keeps the GPU busy: game mode starts",
-                program.as_deref().unwrap_or("a program")
+                "{} {}: game mode starts",
+                program.as_deref().unwrap_or("a program"),
+                if game.is_some() {
+                    "is running"
+                } else {
+                    "keeps the GPU busy"
+                }
             ));
             settings.game_mode = true;
             settings.game_mode_by_tray = true;
