@@ -7,6 +7,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod autostart;
+mod games;
+mod gpu;
 mod host;
 mod icon;
 mod node;
@@ -15,7 +17,7 @@ mod settings;
 mod single_instance;
 
 use node::{Activity, NodeState};
-use policy::{Inputs, Pause, Reason};
+use policy::{AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason};
 use settings::{AWAY_CHOICES, Settings};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
@@ -36,6 +38,7 @@ struct Items {
     start: MenuItem,
     stop: MenuItem,
     game_mode: CheckMenuItem,
+    auto_game: CheckMenuItem,
     pause: CheckMenuItem,
     until_away: CheckMenuItem,
     on_battery: CheckMenuItem,
@@ -49,6 +52,7 @@ impl Items {
     /// Make the ticks match the settings, whatever the click toggled.
     fn show(&self, settings: &Settings) {
         self.game_mode.set_checked(settings.game_mode);
+        self.auto_game.set_checked(settings.auto_game_mode);
         self.pause.set_checked(settings.pause == Pause::Indefinite);
         self.until_away
             .set_checked(settings.pause == Pause::UntilAway);
@@ -72,6 +76,16 @@ struct Shown {
     /// many times it asked since they went missing.
     loading_since: Option<Instant>,
     load_attempts: u32,
+    gpu: gpu::Monitor,
+    /// Whether another program kept the GPU busy on the last readings, and
+    /// since when.
+    gpu_since: Option<(bool, Instant)>,
+    /// False after the user ended an automatic game mode by hand, until the
+    /// GPU goes quiet.
+    auto_armed: bool,
+    /// When a game was last running for sure, so its exit can end game mode
+    /// even when the GPU cannot be read.
+    game_seen: Option<Instant>,
 }
 
 /// How long an unload may take before game mode asks again.
@@ -109,6 +123,7 @@ fn main() {
         start: MenuItem::new("Start node", false, None),
         stop: MenuItem::new("Stop node", false, None),
         game_mode: CheckMenuItem::new("Game mode (free the GPU)", true, false, None),
+        auto_game: CheckMenuItem::new("Game mode when a game uses the GPU", true, false, None),
         pause: CheckMenuItem::new("Pause", true, false, None),
         until_away: CheckMenuItem::new("Pause until I am away", true, false, None),
         on_battery: CheckMenuItem::new("Pause on battery", true, false, None),
@@ -130,6 +145,10 @@ fn main() {
         unloading_since: None,
         loading_since: None,
         load_attempts: 0,
+        gpu: gpu::Monitor::default(),
+        gpu_since: None,
+        auto_armed: true,
+        game_seen: None,
     };
     // A fixed deadline: events that wake the loop in between must not push
     // the next probe back, or a busy desktop would never refresh the icon.
@@ -153,6 +172,7 @@ fn main() {
                     &items.stop,
                     &PredefinedMenuItem::separator(),
                     &items.game_mode,
+                    &items.auto_game,
                     &items.pause,
                     &items.until_away,
                     &items.on_battery,
@@ -191,6 +211,10 @@ fn main() {
                     *control_flow = ControlFlow::Exit;
                     return;
                 } else if let Some(changed) = pick(&event, &items, &settings) {
+                    if settings.game_mode_by_tray && !changed.game_mode {
+                        // The user ended it while the game may still run.
+                        shown.auto_armed = false;
+                    }
                     settings = changed;
                     if !settings.save() {
                         log("settings: could not save");
@@ -216,6 +240,10 @@ fn pick(event: &MenuEvent, items: &Items, settings: &Settings) -> Option<Setting
     };
     if event.id == items.game_mode.id() {
         next.game_mode = !settings.game_mode;
+        // Whichever way, game mode is now the user's.
+        next.game_mode_by_tray = false;
+    } else if event.id == items.auto_game.id() {
+        next.auto_game_mode = !settings.auto_game_mode;
     } else if event.id == items.pause.id() {
         next.pause = toggle(Pause::Indefinite);
     } else if event.id == items.until_away.id() {
@@ -252,6 +280,7 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
     };
     items.status.set_text(label);
 
+    auto_game_mode(items, settings, shown);
     let decision = policy::decide(Inputs {
         pause: settings.pause,
         game_mode: settings.game_mode,
@@ -312,6 +341,99 @@ enum Local {
     LoadingBack,
     NoModel,
     Loaded,
+}
+
+/// Start game mode when a game keeps the GPU busy, and end it once the GPU
+/// is quiet again, if the user ticked the option.
+fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
+    if !settings.auto_game_mode && !settings.game_mode_by_tray {
+        shown.gpu_since = None;
+        return;
+    }
+    let now = Instant::now();
+    let game = games::running_game();
+    if game.is_some() {
+        shown.game_seen = Some(now);
+    } else if !settings.game_mode && shown.auto_armed {
+        // Nothing left for that game's exit to end.
+        shown.game_seen = None;
+    }
+    let game_gone_for = if game.is_some() {
+        None
+    } else {
+        shown.game_seen.map(|at| now - at)
+    };
+    let mut program = game.clone();
+    let gpu = match shown.gpu.busiest() {
+        Ok(busy) => {
+            // A running game counts as a busy GPU, so the quiet delay only
+            // starts once it has exited.
+            let is_busy = busy.is_some() || game.is_some();
+            if shown
+                .gpu_since
+                .is_none_or(|(was_busy, _)| was_busy != is_busy)
+            {
+                shown.gpu_since = Some((is_busy, now));
+            }
+            if !is_busy {
+                shown.auto_armed = true;
+            }
+            if program.is_none() {
+                program = busy.map(|busy| busy.program);
+            }
+            let since = shown.gpu_since.map_or(Duration::ZERO, |(_, at)| now - at);
+            Some(if is_busy {
+                Gpu::BusyFor(since)
+            } else {
+                Gpu::QuietFor(since)
+            })
+        }
+        Err(()) => {
+            shown.gpu_since = None;
+            if game_gone_for.is_some_and(|gone| gone >= settings.game_quiet()) {
+                shown.auto_armed = true;
+            }
+            None
+        }
+    };
+    match policy::auto_game(AutoInputs {
+        enabled: settings.auto_game_mode,
+        game_mode: settings.game_mode,
+        started_by_tray: settings.game_mode_by_tray,
+        armed: shown.auto_armed,
+        gpu,
+        game_running: game.is_some(),
+        game_gone_for,
+        quiet_after: settings.game_quiet(),
+    }) {
+        AutoStep::Stay => return,
+        AutoStep::Start => {
+            log(&format!(
+                "{} {}: game mode starts",
+                program.as_deref().unwrap_or("a program"),
+                if game.is_some() {
+                    "is running"
+                } else {
+                    "keeps the GPU busy"
+                }
+            ));
+            settings.game_mode = true;
+            settings.game_mode_by_tray = true;
+        }
+        AutoStep::End => {
+            log(if gpu.is_some() {
+                "the GPU is free again: game mode ends"
+            } else {
+                "the game has exited: game mode ends"
+            });
+            settings.game_mode = false;
+            settings.game_mode_by_tray = false;
+        }
+    }
+    if !settings.save() {
+        log("settings: could not save");
+    }
+    items.show(settings);
 }
 
 /// Unload the node's models in game mode, load them back after it, and ask
@@ -435,13 +557,48 @@ fn log(line: &str) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "{line}");
+        let _ = writeln!(file, "{} {line}", utc_stamp(std::time::SystemTime::now()));
     }
+}
+
+/// `2026-12-21T18:12:58Z` for a log line: UTC, so it reads the same on any
+/// machine and needs no time zone database.
+fn utc_stamp(at: std::time::SystemTime) -> String {
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_lines_carry_a_utc_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+        assert_eq!(utc_stamp(at(0)), "1970-01-01T00:00:00Z");
+        // 2024-02-29 is a leap day; 2026-12-21 18:12:58 UTC is the tray log above.
+        assert_eq!(utc_stamp(at(1_709_208_000)), "2024-02-29T12:00:00Z");
+        assert_eq!(utc_stamp(at(1_797_876_778)), "2026-12-21T18:12:58Z");
+    }
 
     const SHARING: Activity = Activity {
         held: false,
