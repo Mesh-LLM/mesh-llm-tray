@@ -21,11 +21,30 @@ pub struct Busy {
     pub percent: f64,
 }
 
-/// Programs whose GPU work is the node's own or the desktop's: the node, its
-/// runtimes, this tray, and the compositor. Compared without case.
+/// Programs that draw on the GPU all day without being games: browsers, which
+/// play video and WebGL pages, and animated wallpapers, which render behind
+/// the desktop. On a 4070 Ti, Wallpaper Engine and Chrome each crossed the
+/// threshold and unloaded the models with no game running. A game in a
+/// browser or a store folder is still seen by its full screen or its folder.
+const NOT_GAMES: [&str; 9] = [
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "lively.exe",
+];
+
+/// Programs whose GPU work is the node's own, the desktop's, or not a game's:
+/// the node, its runtimes, this tray, the compositor, browsers and animated
+/// wallpapers. Compared without case.
 fn is_left_out(program: &str) -> bool {
     let program = program.to_ascii_lowercase();
     program == "dwm.exe"
+        || NOT_GAMES.contains(&program.as_str())
         || ["mesh-llm", "skippy", "llama"]
             .iter()
             .any(|prefix| program.starts_with(prefix))
@@ -272,6 +291,8 @@ mod tests {
             3 => Some("dwm.exe".into()),
             4 => Some("chrome.exe".into()),
             5 => Some("Mesh-LLM-Tray.exe".into()),
+            6 => Some("wallpaper64.exe".into()),
+            7 => Some("crosvm.exe".into()),
             _ => None,
         }
     }
@@ -311,10 +332,25 @@ mod tests {
     #[test]
     fn video_and_light_work_are_not_busy() {
         assert_eq!(busiest(&[sample(4, "VideoDecode", 60.0)], named), None);
-        assert_eq!(busiest(&[sample(4, "3D", BUSY_PERCENT - 0.1)], named), None);
-        assert!(busiest(&[sample(4, "3D", BUSY_PERCENT)], named).is_some());
+        assert_eq!(busiest(&[sample(1, "3D", BUSY_PERCENT - 0.1)], named), None);
+        assert!(busiest(&[sample(1, "3D", BUSY_PERCENT)], named).is_some());
         // The compositor can spike on a busy desktop.
         assert_eq!(busiest(&[sample(3, "3D", 40.0)], named), None);
+    }
+
+    #[test]
+    fn browsers_and_wallpapers_are_not_games() {
+        // Seen on the fixe on 21/12: both unloaded the models with no game.
+        assert_eq!(busiest(&[sample(6, "3D", 35.0)], named), None);
+        assert_eq!(busiest(&[sample(4, "3D", 60.0)], named), None);
+        // An Android game in Google Play Games runs in crosvm: still a game.
+        assert_eq!(
+            busiest(&[sample(6, "3D", 35.0), sample(7, "3D", 40.0)], named),
+            Some(Busy {
+                program: "crosvm.exe".into(),
+                percent: 40.0
+            })
+        );
     }
 
     #[test]
