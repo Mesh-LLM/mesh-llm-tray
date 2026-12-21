@@ -83,6 +83,9 @@ struct Shown {
     /// False after the user ended an automatic game mode by hand, until the
     /// GPU goes quiet.
     auto_armed: bool,
+    /// When a game was last running for sure, so its exit can end game mode
+    /// even when the GPU cannot be read.
+    game_seen: Option<Instant>,
 }
 
 /// How long an unload may take before game mode asks again.
@@ -145,6 +148,7 @@ fn main() {
         gpu: gpu::Monitor::default(),
         gpu_since: None,
         auto_armed: true,
+        game_seen: None,
     };
     // A fixed deadline: events that wake the loop in between must not push
     // the next probe back, or a busy desktop would never refresh the icon.
@@ -348,6 +352,17 @@ fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
     }
     let now = Instant::now();
     let game = games::running_game();
+    if game.is_some() {
+        shown.game_seen = Some(now);
+    } else if !settings.game_mode && shown.auto_armed {
+        // Nothing left for that game's exit to end.
+        shown.game_seen = None;
+    }
+    let game_gone_for = if game.is_some() {
+        None
+    } else {
+        shown.game_seen.map(|at| now - at)
+    };
     let mut program = game.clone();
     let gpu = match shown.gpu.busiest() {
         Ok(busy) => {
@@ -375,6 +390,9 @@ fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
         }
         Err(()) => {
             shown.gpu_since = None;
+            if game_gone_for.is_some_and(|gone| gone >= settings.game_quiet()) {
+                shown.auto_armed = true;
+            }
             None
         }
     };
@@ -385,6 +403,7 @@ fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
         armed: shown.auto_armed,
         gpu,
         game_running: game.is_some(),
+        game_gone_for,
         quiet_after: settings.game_quiet(),
     }) {
         AutoStep::Stay => return,
@@ -402,7 +421,11 @@ fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
             settings.game_mode_by_tray = true;
         }
         AutoStep::End => {
-            log("the GPU is free again: game mode ends");
+            log(if gpu.is_some() {
+                "the GPU is free again: game mode ends"
+            } else {
+                "the game has exited: game mode ends"
+            });
             settings.game_mode = false;
             settings.game_mode_by_tray = false;
         }

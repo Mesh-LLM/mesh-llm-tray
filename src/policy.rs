@@ -191,6 +191,9 @@ pub struct AutoInputs {
     /// the game fills the GPU memory, and keeps it on while the game runs,
     /// even when the GPU is quiet in a menu.
     pub game_running: bool,
+    /// How long ago the game that was running for sure exited, `None` when
+    /// there was none. It ends game mode when the GPU cannot be read.
+    pub game_gone_for: Option<Duration>,
     /// How long the GPU must stay quiet, with no game running, before an
     /// automatic game mode ends.
     pub quiet_after: Duration,
@@ -225,6 +228,12 @@ pub fn auto_game(inputs: AutoInputs) -> AutoStep {
         }
         return match inputs.gpu {
             Some(Gpu::QuietFor(quiet)) if quiet >= inputs.quiet_after => AutoStep::End,
+            None if inputs
+                .game_gone_for
+                .is_some_and(|gone| gone >= inputs.quiet_after) =>
+            {
+                AutoStep::End
+            }
             _ => AutoStep::Stay,
         };
     }
@@ -435,6 +444,7 @@ mod auto_game_tests {
             armed: true,
             gpu: Some(Gpu::QuietFor(Duration::ZERO)),
             game_running: false,
+            game_gone_for: None,
             quiet_after: AUTO_GAME_QUIET,
         }
     }
@@ -490,6 +500,19 @@ mod auto_game_tests {
         assert_eq!(auto_game(i), AutoStep::Stay);
         i.gpu = Some(Gpu::QuietFor(AUTO_GAME_QUIET));
         assert_eq!(auto_game(i), AutoStep::End);
+    }
+
+    #[test]
+    fn a_known_game_that_exited_ends_it_even_when_the_gpu_is_unreadable() {
+        let mut i = running();
+        i.gpu = None;
+        i.game_gone_for = Some(30 * SEC);
+        assert_eq!(auto_game(i), AutoStep::Stay);
+        i.game_gone_for = Some(AUTO_GAME_QUIET);
+        assert_eq!(auto_game(i), AutoStep::End);
+        // A busy GPU still wins: another game may be running.
+        i.gpu = Some(Gpu::BusyFor(SEC));
+        assert_eq!(auto_game(i), AutoStep::Stay);
     }
 
     #[test]
