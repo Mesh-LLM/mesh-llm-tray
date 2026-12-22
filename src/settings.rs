@@ -59,10 +59,29 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|text| Self::parse(&text))
-            .unwrap_or_default()
+        path().map(|path| Self::read(&path)).unwrap_or_default()
+    }
+
+    /// The settings in the file at `path`. One that is there but does not read,
+    /// after an edit by hand for instance, is kept aside: the next save would
+    /// write the defaults over it, with the models still to load back.
+    fn read(path: &Path) -> Self {
+        let read = match std::fs::read(path) {
+            // A name in another encoding costs that name, not the whole file.
+            Ok(bytes) => Self::parse(&String::from_utf8_lossy(&bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => None,
+        };
+        read.unwrap_or_else(|| {
+            let aside = path.with_extension("broken.json");
+            crate::log(if std::fs::copy(path, aside).is_ok() {
+                "settings: settings.json does not read, kept as settings.broken.json: \
+                 starting from the defaults"
+            } else {
+                "settings: settings.json does not read: starting from the defaults"
+            });
+            Self::default()
+        })
     }
 
     /// True when the file was written.
@@ -73,15 +92,13 @@ impl Settings {
         write(&path, &self.to_json())
     }
 
-    /// Unknown or missing fields keep their defaults, so an older or newer
-    /// tray never fails on the file.
-    fn parse(text: &str) -> Self {
+    /// `None` when the text is no JSON. Unknown or missing fields keep their
+    /// defaults, so an older or newer tray never fails on the file.
+    fn parse(text: &str) -> Option<Self> {
         let mut settings = Self::default();
         // Notepad and PowerShell may save the file with a byte order mark.
         let text = text.trim_start_matches('\u{feff}');
-        let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return settings;
-        };
+        let value = serde_json::from_str::<Value>(text).ok()?;
         let names = |key| -> Option<Vec<String>> {
             let names = value.get(key)?.as_array()?.iter();
             Some(
@@ -115,7 +132,7 @@ impl Settings {
         {
             settings.away_after_mins = mins;
         }
-        settings
+        Some(settings)
     }
 
     fn to_json(&self) -> String {
@@ -167,6 +184,10 @@ fn write(path: &Path, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn parse(text: &str) -> Settings {
+        Settings::parse(text).expect("valid JSON")
+    }
+
     #[test]
     fn settings_round_trip_through_json() {
         let settings = Settings {
@@ -180,25 +201,56 @@ mod tests {
             pause_on_battery: false,
             away_after_mins: 30,
         };
-        assert_eq!(Settings::parse(&settings.to_json()), settings);
+        assert_eq!(parse(&settings.to_json()), settings);
     }
 
     #[test]
-    fn a_missing_or_broken_file_gives_the_defaults() {
-        assert_eq!(Settings::parse(""), Settings::default());
-        assert_eq!(Settings::parse("not json"), Settings::default());
-        assert_eq!(Settings::parse("{}"), Settings::default());
+    fn a_missing_file_gives_the_defaults() {
+        let nowhere = std::env::temp_dir().join("mesh-llm-tray-no-such-folder");
+        let settings = Settings::read(&nowhere.join("settings.json"));
+        assert_eq!(settings, Settings::default());
+        assert!(!nowhere.exists());
+        assert_eq!(parse("{}"), Settings::default());
+    }
+
+    #[test]
+    fn a_file_that_does_not_read_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("mesh-llm-tray-broken-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        // A comma left after the last name, as an edit by hand can.
+        let edited = r#"{"game_models": ["a"], "not_games": ["obs64.exe",]}"#;
+        assert!(write(&file, edited));
+        let settings = Settings::read(&file);
+        assert_eq!(settings, Settings::default());
+        // The first click saves over it.
+        assert!(write(&file, &settings.to_json()));
+        let kept = std::fs::read_to_string(dir.join("settings.broken.json"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept.ok().as_deref(), Some(edited));
+    }
+
+    #[test]
+    fn a_name_in_another_encoding_does_not_lose_the_rest() {
+        let dir = std::env::temp_dir().join(format!("mesh-llm-tray-ansi-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        // PowerShell 5.1's Set-Content writes an accent as a single byte.
+        let ansi = b"{\"game_models\": [\"a\"], \"not_games\": [\"jou\xe9.exe\"]}";
+        std::fs::write(&file, ansi).unwrap();
+        let settings = Settings::read(&file);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(settings.game_models, ["a"]);
     }
 
     #[test]
     fn a_file_saved_with_a_byte_order_mark_is_read() {
-        let settings = Settings::parse("\u{feff}{\"pause\":\"indefinite\"}");
+        let settings = parse("\u{feff}{\"pause\":\"indefinite\"}");
         assert_eq!(settings.pause, Pause::Indefinite);
     }
 
     #[test]
     fn unknown_values_fall_back_to_the_defaults() {
-        let settings = Settings::parse(r#"{"pause":"later","away_after_mins":7,"extra":1}"#);
+        let settings = parse(r#"{"pause":"later","away_after_mins":7,"extra":1}"#);
         assert_eq!(settings, Settings::default());
     }
 
@@ -213,29 +265,20 @@ mod tests {
     fn automatic_game_mode_is_off_until_asked_for() {
         assert!(!Settings::default().auto_game_mode);
         // An older file without the keys keeps game mode as the user's own.
-        let settings = Settings::parse(r#"{"game_mode":true}"#);
+        let settings = parse(r#"{"game_mode":true}"#);
         assert!(settings.game_mode && !settings.game_mode_by_tray);
         // "Started by the tray" means nothing once game mode is over.
-        let settings = Settings::parse(r#"{"game_mode":false,"game_mode_by_tray":true}"#);
+        let settings = parse(r#"{"game_mode":false,"game_mode_by_tray":true}"#);
         assert!(!settings.game_mode_by_tray);
     }
 
     #[test]
     fn the_game_quiet_delay_is_a_minute_unless_the_file_says_otherwise() {
         assert_eq!(Settings::default().game_quiet(), Duration::from_secs(60));
-        assert_eq!(
-            Settings::parse(r#"{"game_quiet_secs":300}"#).game_quiet_secs,
-            300
-        );
+        assert_eq!(parse(r#"{"game_quiet_secs":300}"#).game_quiet_secs, 300);
         // Out of bounds keeps the default.
-        assert_eq!(
-            Settings::parse(r#"{"game_quiet_secs":2}"#).game_quiet_secs,
-            60
-        );
-        assert_eq!(
-            Settings::parse(r#"{"game_quiet_secs":86400}"#).game_quiet_secs,
-            60
-        );
+        assert_eq!(parse(r#"{"game_quiet_secs":2}"#).game_quiet_secs, 60);
+        assert_eq!(parse(r#"{"game_quiet_secs":86400}"#).game_quiet_secs, 60);
     }
 
     #[test]
@@ -245,7 +288,7 @@ mod tests {
         let file = dir.join("nested").join("settings.json");
         assert!(write(&file, &Settings::default().to_json()));
         let text = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(Settings::parse(&text), Settings::default());
+        assert_eq!(parse(&text), Settings::default());
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
