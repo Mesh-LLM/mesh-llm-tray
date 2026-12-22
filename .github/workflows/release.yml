@@ -17,15 +17,17 @@ permissions:
 
 jobs:
   # On schedule: if mesh-llm has a release newer than MESH_VERSION, bump the
-  # tray's patch version, record the mesh version on a release/vX.Y.Z branch
-  # and open a pull request. Merging it releases (see the windows job).
+  # tray's patch version, record the mesh version on a bump/mesh-vX.Y.Z branch
+  # and open a pull request. Merging it releases (see the windows job). A
+  # branch already there is left as it is, since someone may have added to it;
+  # delete it to start again from master.
   bump:
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
-      contents: write # push the release branch
+      contents: write # push the bump branch
       pull-requests: write # open the pull request
-      actions: write # start CI on the release branch
+      actions: write # start CI on the bump branch
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -36,24 +38,36 @@ jobs:
           if [ "$(cat MESH_VERSION 2>/dev/null || true)" = "$mesh" ]; then
             echo "mesh $mesh already released"; exit 0
           fi
+          branch="bump/mesh-$mesh"
+          # Exit 2 means no such branch; anything else but 0 is a failure.
+          rc=0
+          git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null || rc=$?
+          case "$rc" in
+            0) new_branch=false ;;
+            2) new_branch=true ;;
+            *) echo "cannot list branches (git exit $rc)"; exit 1 ;;
+          esac
+          if [ "$new_branch" = false ] &&
+              [ -n "$(gh pr list --head "$branch" --state all --json number -q '.[].number')" ]; then
+            echo "mesh $mesh already has a pull request from $branch"; exit 0
+          fi
           old="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           new="$(echo "$old" | awk -F. '{print $1"."$2"."$3+1}')"
           sed -i "0,/^version = \"$old\"/s//version = \"$new\"/" Cargo.toml
           sed -i "/^name = \"mesh-llm-tray\"/{n;s/^version = \"$old\"/version = \"$new\"/}" Cargo.lock
           echo "$mesh" > MESH_VERSION
-          branch="release/v$new"
           title="Release $new for mesh-llm $mesh"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$branch"
-          git commit -am "$title"
-          git push --force origin "$branch"
-          # Pushes made with GITHUB_TOKEN start no workflow: run CI on the
-          # branch so the pull request gets its checks.
-          gh workflow run release.yml --ref "$branch"
-          if [ -n "$(gh pr list --head "$branch" --state open --json number -q '.[].number')" ]; then
-            gh pr edit "$branch" --title "$title"
-          elif ! gh pr create --base master --head "$branch" --title "$title" \
+          if [ "$new_branch" = true ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git commit -am "$title"
+            git push origin "$branch"
+            # Pushes made with GITHUB_TOKEN start no workflow: run CI on the
+            # branch so the pull request gets its checks.
+            gh workflow run release.yml --ref "$branch"
+          fi
+          if ! gh pr create --base master --head "$branch" --title "$title" \
               --body "mesh-llm $mesh is out. Merging this releases the tray v$new."; then
             # The organization may not let GitHub Actions open pull requests.
             url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/master...$branch?expand=1"
