@@ -76,6 +76,19 @@ pub fn decide(inputs: Inputs) -> Decision {
     }
 }
 
+/// Whether the tray still has a hold of its own to lift after a poll. One it
+/// could not lift is tried again on the next poll.
+pub fn still_to_lift(want: bool, was_held: bool, lifted: bool) -> bool {
+    want || (was_held && !lifted)
+}
+
+/// Whether the node stays held once the tray has quit: only when the user
+/// asked for it with no end in sight, or for a game mode that stays on. Nobody
+/// would be left to see the user go away or the PC plugged in again.
+pub fn holds_without_the_tray(pause: Pause, game_mode: bool) -> bool {
+    game_mode || pause == Pause::Indefinite
+}
+
 /// A model the node lists as its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
@@ -430,6 +443,24 @@ mod tests {
             i.on_battery = true;
             assert_eq!(decide(i).hold, Some(Reason::GameMode), "{pause:?}");
         }
+    }
+
+    #[test]
+    fn a_hold_that_could_not_be_lifted_is_still_to_lift() {
+        assert!(still_to_lift(true, false, false));
+        assert!(still_to_lift(false, true, false));
+        assert!(!still_to_lift(false, true, true));
+        // One the tray did not put is not its to lift.
+        assert!(!still_to_lift(false, false, false));
+    }
+
+    #[test]
+    fn only_what_the_user_turned_on_outlives_the_tray() {
+        assert!(holds_without_the_tray(Pause::Indefinite, false));
+        assert!(holds_without_the_tray(Pause::Off, true));
+        assert!(!holds_without_the_tray(Pause::UntilAway, false));
+        // On battery, nothing else set.
+        assert!(!holds_without_the_tray(Pause::Off, false));
     }
 
     fn names(list: &[&str]) -> Vec<String> {
