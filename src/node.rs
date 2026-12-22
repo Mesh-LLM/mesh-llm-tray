@@ -2,6 +2,7 @@
 //! commands a person would type to open, start or stop it, and its local
 //! activity API.
 
+use crate::policy::Model;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -163,26 +164,39 @@ pub fn set_held(held: bool) -> bool {
     reply.is_some_and(|(status, _)| status == 200)
 }
 
-/// The models this node serves itself, by the names `mesh-llm load` takes.
-pub fn local_models() -> Option<Vec<String>> {
+/// The models this node serves itself.
+pub fn local_models() -> Option<Vec<Model>> {
     let (status, body) = request("GET", "/api/runtime", None)?;
     let runtime: serde_json::Value = (status == 200)
         .then(|| serde_json::from_str(&body).ok())
         .flatten()?;
+    models_in(&runtime)
+}
+
+/// The models in a `/api/runtime` reply. Older nodes give fewer fields.
+fn models_in(runtime: &serde_json::Value) -> Option<Vec<Model>> {
+    let text = |model: &serde_json::Value, key| Some(model.get(key)?.as_str()?.to_string());
     Some(
         runtime
             .get("models")?
             .as_array()?
             .iter()
-            .filter_map(|model| Some(model.get("name")?.as_str()?.to_string()))
+            .filter_map(|model| {
+                let name = text(model, "name")?;
+                Some(Model {
+                    target: text(model, "instance_id").unwrap_or_else(|| name.clone()),
+                    leaving: text(model, "status").as_deref() == Some("shutting down"),
+                    name,
+                })
+            })
             .collect(),
     )
 }
 
-/// `mesh-llm unload <model>`, which frees the model's memory. The command
+/// `mesh-llm unload <target>`, which frees the model's memory. The command
 /// reads the owner-control credential the node keeps for its owner.
-pub fn unload(model: &str) -> Option<Child> {
-    model_command("unload", model)
+pub fn unload(target: &str) -> Option<Child> {
+    model_command("unload", target)
 }
 
 /// `mesh-llm load <model>`. Loading can outlast the command's own wait; the
@@ -260,6 +274,30 @@ mod tests {
         assert_eq!(probe(), NodeState::Running);
         drop(listener);
         assert_eq!(probe(), NodeState::Stopped);
+    }
+
+    #[test]
+    fn a_listed_model_is_unloaded_by_its_instance() {
+        let runtime = serde_json::json!({"models": [
+            {"name": "a", "instance_id": "runtime-1", "status": "ready"},
+            {"name": "a", "instance_id": "runtime-2", "status": "shutting down"},
+            {"name": "b"},
+        ]});
+        let model = |name: &str, target: &str, leaving| Model {
+            name: name.into(),
+            target: target.into(),
+            leaving,
+        };
+        assert_eq!(
+            models_in(&runtime).unwrap(),
+            [
+                model("a", "runtime-1", false),
+                model("a", "runtime-2", true),
+                // An older node that names no instance.
+                model("b", "b", false),
+            ]
+        );
+        assert_eq!(models_in(&serde_json::json!({})), None);
     }
 
     #[test]
