@@ -91,6 +91,8 @@ pub struct Serving {
     process: Process,
     /// The service host that runs it, and would start it again.
     service: Option<Process>,
+    /// Whether the service's scheduled task has to end with it.
+    ends_task: bool,
 }
 
 /// The node to stop: the process that listens on the console port, not the one
@@ -101,8 +103,23 @@ pub fn serving() -> Option<Serving> {
     if !process::is_node(&process.program()?) {
         return None;
     }
-    let service = service_host().filter(|host| process.parent() == Some(host.pid()));
-    Some(Serving { process, service })
+    let host = service_host();
+    let hosted = host
+        .as_ref()
+        .map(|host| process.parent() == Some(host.pid()));
+    Some(Serving {
+        process,
+        service: host.filter(|_| hosted == Some(true)),
+        ends_task: ends_task(hosted, is_the_services()),
+    })
+}
+
+/// Whether the service's task runs the node watched. `hosted` tells whether
+/// the service host started that node, `None` when no host runs. The task may
+/// then have been edited to run a script of its owner, which would start the
+/// node again as well. Ending a task that does not run does nothing.
+fn ends_task(hosted: Option<bool>, on_service_port: bool) -> bool {
+    hosted.unwrap_or(on_service_port)
 }
 
 impl Serving {
@@ -112,18 +129,21 @@ impl Serving {
         Some(Self {
             process,
             service: None,
+            ends_task: false,
         })
     }
 
     /// End this node the way `mesh-llm stop` does, which would end every other
     /// node of the PC too. True once it has exited.
     pub fn end(&self) -> bool {
-        if let Some(host) = &self.service {
-            // The host starts its node again unless the task ends first, and
-            // takes the node down with it.
+        if self.ends_task {
+            // What the task runs starts its node again unless it ends first.
             let _ = hidden("schtasks")
                 .args(["/End", "/TN", SERVICE_TASK])
                 .status();
+        }
+        if let Some(host) = &self.service {
+            // The host takes the node down with it.
             if !host.gone_within(END_WAIT) {
                 force(host);
             }
@@ -357,6 +377,16 @@ fn hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn stop_ends_the_task_that_would_start_the_node_again() {
+        assert!(ends_task(Some(true), true));
+        // The service runs another node than the one watched.
+        assert!(!ends_task(Some(false), true));
+        // A task that runs its owner's own script records no host.
+        assert!(ends_task(None, true));
+        assert!(!ends_task(None, false));
+    }
 
     #[test]
     fn a_listening_console_reads_as_running() {

@@ -2,6 +2,10 @@
 
 Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https://semver.org/) and each one is a `vX.Y.Z` tag with a [GitHub release](https://github.com/Mesh-LLM/mesh-llm-tray/releases).
 
+## Unreleased
+
+- **Stop node** also ends the background service when its scheduled task runs a script of your own instead of mesh-llm's service host. Before, such a script started the node again.
+
 ## 0.4.2 (2026-12-22)
 
 - Unticking game mode while the node is still unloading a model loads that model back once it is gone. Before, the tray took it for already back, and it stayed unloaded.
