@@ -2,7 +2,7 @@
 //! node is up, and a menu opens its console, starts or stops it, and pauses
 //! the work it takes from the mesh.
 //! Everything goes through what a person would use: the console port and its
-//! local API, the `mesh-llm` scheduled task and `mesh-llm stop`.
+//! local API, the `mesh-llm` scheduled task, `mesh-llm load` and `unload`.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -13,11 +13,12 @@ mod host;
 mod icon;
 mod node;
 mod policy;
+mod process;
 mod settings;
 mod single_instance;
 
 use node::{Activity, NodeState};
-use policy::{AskLoad, Asked, AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason};
+use policy::{AskLoad, Asked, AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason, StopStep};
 use settings::{AWAY_CHOICES, Settings};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,6 +31,8 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 const POLL: Duration = Duration::from_secs(3);
+/// While the node stops, which should not take longer than its requests.
+const STOP_POLL: Duration = Duration::from_secs(1);
 
 /// How long Quit waits for the worker to save the last clicks.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
@@ -48,6 +51,7 @@ enum UserEvent {
 enum Order {
     Click(Click),
     Autostart(bool),
+    Stop,
     /// Look at the node now rather than at the next poll.
     Refresh,
     Quit,
@@ -132,6 +136,15 @@ struct Shown {
     resumed: bool,
     /// The program the menu offers to leave out.
     detected: Option<String>,
+    /// The node on its way to a stop.
+    stopping: Option<Stopping>,
+}
+
+/// A click on Stop, until the node has ended.
+struct Stopping {
+    /// Found at the click, so what ends is the node the menu was about.
+    node: node::Serving,
+    since: Instant,
 }
 
 /// What the icon shows for sure: only what Windows took.
@@ -194,6 +207,7 @@ impl Shown {
             game_seen: settings.game_mode_by_tray.then(Instant::now),
             resumed: settings.game_mode_by_tray,
             detected: None,
+            stopping: None,
         }
     }
 }
@@ -325,7 +339,7 @@ fn main() {
                 } else if event.id == items.start.id() {
                     node::start();
                 } else if event.id == items.stop.id() {
-                    node::stop();
+                    let _ = orders.send(Order::Stop);
                 } else if event.id == items.autostart.id() {
                     // The menu already flipped the check.
                     let _ = orders.send(Order::Autostart(items.autostart.is_checked()));
@@ -478,7 +492,12 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
     loop {
         let view = refresh(to_loop, &mut settings, &mut shown);
         let _ = to_loop.send_event(UserEvent::View(view));
-        let first = match orders.recv_timeout(POLL) {
+        let wait = if shown.stopping.is_some() {
+            STOP_POLL
+        } else {
+            POLL
+        };
+        let first = match orders.recv_timeout(wait) {
             Ok(order) => order,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -502,13 +521,103 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
                     // Keep the tick only if the registry agrees.
                     let _ = to_loop.send_event(UserEvent::Autostart(autostart::is_enabled()));
                 }
+                Order::Stop => stop(&mut shown, node::serving),
                 Order::Refresh => {}
                 Order::Quit => {
+                    if shown.stopping.is_some() {
+                        // Nobody would be left to end it once it is done.
+                        end_node(&mut settings, &mut shown);
+                    }
                     quit(&settings, &shown);
                     return;
                 }
             }
         }
+    }
+}
+
+/// Begin to stop the node `find` gives. Clicking again meanwhile changes
+/// nothing.
+fn stop(shown: &mut Shown, find: impl FnOnce() -> Option<node::Serving>) {
+    if shown.stopping.is_some() {
+        return;
+    }
+    let Some(node) = find() else {
+        log("stopping the node: found none to stop on the console port");
+        return;
+    };
+    log("stopping the node: it finishes its requests first");
+    // What game mode was refused is worth asking again.
+    shown
+        .unloads
+        .retain(|_, request| !request.answered.load(Ordering::Acquire));
+    shown.stopping = Some(Stopping {
+        node,
+        since: Instant::now(),
+    });
+}
+
+/// Unload the models of a node that stops, and end it once they are gone or
+/// have had their time. True once that is over.
+fn keep_stopping(settings: &mut Settings, shown: &mut Shown) -> bool {
+    let Some(stopping) = &shown.stopping else {
+        return false;
+    };
+    // Read before the list, as in game mode.
+    let unloads = asked(&shown.unloads);
+    let models = listed(&unloads);
+    let since = stopping.since.elapsed();
+    match policy::stop_step(since, models.as_deref(), &unloads) {
+        StopStep::Unload(models) => {
+            for model in models {
+                log(&format!("stopping the node: unloading {}", model.name));
+                let answered = run_logged("unload", &model.name, node::unload(&model.target));
+                shown
+                    .unloads
+                    .insert(model.target, Request::sent(None, answered));
+            }
+            false
+        }
+        StopStep::Wait => false,
+        StopStep::End => {
+            if since >= policy::STOP_PATIENCE {
+                log("stopping the node: its requests did not finish in time");
+            }
+            end_node(settings, shown);
+            true
+        }
+    }
+}
+
+/// End the node that stops, now.
+fn end_node(settings: &mut Settings, shown: &mut Shown) {
+    let Some(stopping) = shown.stopping.take() else {
+        return;
+    };
+    if !stopping.node.end() {
+        log("stopping the node: could not end it");
+        return;
+    }
+    log("the node has stopped");
+    // The next one starts without the override, and loads its models by itself.
+    shown.held = false;
+    shown.unloads.clear();
+    shown.loads.clear();
+    let after = after_stop(settings);
+    if after != *settings {
+        *settings = after;
+        if !settings.save() {
+            log("settings: could not save");
+        }
+    }
+}
+
+/// The settings once Stop has ended the node: no model is left for game mode to
+/// load back into the next one.
+fn after_stop(settings: &Settings) -> Settings {
+    Settings {
+        game_models: Vec::new(),
+        ..settings.clone()
     }
 }
 
@@ -571,12 +680,7 @@ fn refresh(
     let state = node::probe();
     let running = state == NodeState::Running;
     // Only a stopped node needs to know: Start is off while it runs.
-    let service = !running && node::service_installed();
-    let label = match (state, service) {
-        (NodeState::Running, _) => "MeshLLM is running",
-        (NodeState::Stopped, true) => "MeshLLM is stopped",
-        (NodeState::Stopped, false) => "MeshLLM is stopped (run `mesh-llm setup` first)",
-    };
+    let can_start = !running && node::can_start();
 
     auto_game_mode(to_loop, settings, shown);
     let decision = policy::decide(Inputs {
@@ -594,7 +698,7 @@ fn refresh(
     }
     let mut activity = running.then(node::activity).flatten();
     if let Some(now) = activity {
-        let want = decision.hold.is_some();
+        let want = decision.hold.is_some() || shown.stopping.is_some();
         let mut lifted = !now.held;
         if (want && !now.held) || (!want && shown.held && now.held) {
             if node::set_held(want) {
@@ -607,7 +711,14 @@ fn refresh(
         }
         shown.held = policy::still_to_lift(want, shown.held, lifted);
     }
-    let local = if running {
+    if keep_stopping(settings, shown) {
+        // Say what came of it at once.
+        return refresh(to_loop, settings, shown);
+    }
+    let stopping = shown.stopping.is_some();
+    let local = if stopping {
+        Local::Stopping
+    } else if running {
         game_mode(settings, shown)
     } else {
         // A stopped node forgot what it was asked.
@@ -617,11 +728,27 @@ fn refresh(
     };
     View {
         state,
-        label,
+        label: node_label(state, stopping, can_start, node::is_the_services()),
         activity: activity_label(decision.hold, activity, local),
         detected: shown.detected.clone(),
-        can_start: !running && service,
-        can_stop: running && node::mesh_llm_exe().is_some(),
+        can_start,
+        can_stop: running && !stopping && node::serving().is_some(),
+    }
+}
+
+/// The first line of the menu.
+fn node_label(
+    state: NodeState,
+    stopping: bool,
+    can_start: bool,
+    is_the_services: bool,
+) -> &'static str {
+    match state {
+        _ if stopping => "MeshLLM is stopping...",
+        NodeState::Running => "MeshLLM is running",
+        // `setup` would not start a node on another port.
+        NodeState::Stopped if can_start || !is_the_services => "MeshLLM is stopped",
+        NodeState::Stopped => "MeshLLM is stopped (run `mesh-llm setup` first)",
     }
 }
 
@@ -629,6 +756,8 @@ fn refresh(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
     Unknown,
+    /// The node finishes its requests before it stops.
+    Stopping,
     /// Game mode is on, resumed at start, and its models stay until a game is
     /// seen.
     Kept,
@@ -898,6 +1027,7 @@ fn run_logged(
 /// The second line of the menu: whether the node takes work from the mesh.
 fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local) -> String {
     match (hold, activity) {
+        _ if local == Local::Stopping => "Finishing its requests, 30 seconds at most".into(),
         (
             Some(reason),
             Some(Activity {
@@ -934,6 +1064,10 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
 /// Append a line to %TEMP%\mesh-llm-tray.log; the app has no console to print to.
 fn log(line: &str) {
     use std::io::Write;
+    if cfg!(test) {
+        // That file is the one of the tray this PC may be running.
+        return;
+    }
     let path = std::env::temp_dir().join("mesh-llm-tray.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
@@ -1105,6 +1239,76 @@ mod tests {
             .filter(|_| drawn.update(running, "up", || false, || false))
             .collect();
         assert_eq!(again, [4, 8, 16, 32]);
+    }
+
+    #[test]
+    fn the_menu_says_the_node_is_stopping() {
+        use NodeState::{Running, Stopped};
+        assert_eq!(
+            node_label(Running, true, false, true),
+            "MeshLLM is stopping..."
+        );
+        // Whatever holds it paused meanwhile.
+        for hold in [None, Some(Reason::GameMode), Some(Reason::Paused)] {
+            assert_eq!(
+                activity_label(hold, Some(PAUSED), Local::Stopping),
+                "Finishing its requests, 30 seconds at most"
+            );
+        }
+        assert_eq!(
+            node_label(Running, false, false, true),
+            "MeshLLM is running"
+        );
+        assert_eq!(node_label(Stopped, false, true, true), "MeshLLM is stopped");
+        assert_eq!(
+            node_label(Stopped, false, false, true),
+            "MeshLLM is stopped (run `mesh-llm setup` first)"
+        );
+        // The service has nothing to do with a node on another port.
+        assert_eq!(
+            node_label(Stopped, false, false, false),
+            "MeshLLM is stopped"
+        );
+    }
+
+    #[test]
+    fn a_stopped_node_leaves_no_model_to_load_back() {
+        let settings = Settings {
+            pause: Pause::Indefinite,
+            game_mode: true,
+            game_models: vec!["a".into()],
+            ..Settings::default()
+        };
+        let after = after_stop(&settings);
+        assert!(after.game_models.is_empty());
+        // The rest is the user's.
+        assert!(after.game_mode && after.pause == Pause::Indefinite);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_second_click_on_stop_changes_nothing() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut settings = Settings::default();
+        let mut shown = Shown::new(&settings);
+        let request = |answered| Request::sent(None, Arc::new(AtomicBool::new(answered)));
+        shown.unloads.insert("refused".into(), request(true));
+        shown.unloads.insert("sent".into(), request(false));
+        stop(&mut shown, || node::Serving::of(child.id()));
+        // Game mode's own unloads go on; one the node refused is asked again.
+        assert!(shown.unloads.keys().eq(["sent"]));
+        let since = shown.stopping.as_ref().unwrap().since;
+        stop(&mut shown, || panic!("looked for a node again"));
+        assert_eq!(shown.stopping.as_ref().unwrap().since, since);
+        end_node(&mut settings, &mut shown);
+        // The next node is neither paused nor asked for anything by this one.
+        assert!(shown.stopping.is_none() && !shown.held && shown.unloads.is_empty());
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     #[test]

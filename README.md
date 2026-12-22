@@ -11,7 +11,7 @@ A Windows notification-area icon for a local [MeshLLM](https://github.com/Mesh-L
 - The MeshLLM logo in colour with a green badge while the node answers on `localhost:3131`, greyed otherwise. It checks every 3 seconds.
 - **Open console** opens the web console in the default browser.
 - **Start node** runs the background service `mesh-llm setup --service` installed (the `mesh-llm` scheduled task).
-- **Stop node** runs `mesh-llm stop` with the node's own `mesh-llm.exe` (read from its `owner.json`), so an older install on `PATH` never handles a newer node. `stop` ends the service first, so it does not restart the node.
+- **Stop node** lets the node's models finish the requests they are answering, for 30 seconds at most: it pauses the node, unloads its models, then ends it. The menu says `MeshLLM is stopping...` meanwhile, and **Quit** ends the node at once. It ends only the node on the console port the icon watches, while `mesh-llm stop` ends every node of the PC. When the background service runs that node, its scheduled task ends first, so the service does not start it again. The item is greyed when the node is not the tray's to end: one started as administrator, or one inside another application such as the MeshLLM app.
 - **Start with Windows** copies the icon to `%LOCALAPPDATA%\Programs\MeshLLM Tray\` and adds a value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` that starts that copy, the list Windows' startup apps settings show. The item is ticked only when that value starts the copy, so a value left pointing at a moved file shows unticked and ticking it repairs it.
 - One icon per session: starting it again while one runs does nothing.
 - The second line of the menu says whether the node takes work from the mesh: sharing, paused and why, no model loaded, or stopped.
@@ -31,7 +31,7 @@ A pause uses the node's local activity API (`PUT /api/runtime/activity/override`
 enabled = true
 ```
 
-Without it the node ignores the pause, and the menu says so. With the default `response = "pause_remote"`, a paused node stops taking work from the mesh and still answers your own requests; `response = "pause_all"` stops both. Models stay loaded during a pause. The tray repeats the pause after the node restarts, and keeps your choices in `%APPDATA%\MeshLLM Tray\settings.json`, so a pause also survives a restart of the tray. For a node on another console port, set `MESH_LLM_TRAY_CONSOLE_PORT`.
+Without it the node ignores the pause, and the menu says so. With the default `response = "pause_remote"`, a paused node stops taking work from the mesh and still answers your own requests; `response = "pause_all"` stops both. Models stay loaded during a pause. The tray repeats the pause after the node restarts, and keeps your choices in `%APPDATA%\MeshLLM Tray\settings.json`, so a pause also survives a restart of the tray. For a node on another console port, set `MESH_LLM_TRAY_CONSOLE_PORT`; **Start node** is then greyed, since the service only runs the node on port 3131.
 
 It only uses what a person would: the console port and the node's local API, the scheduled task and the `mesh-llm` command. It talks to nothing but `localhost` and needs no administrator rights. No console window opens.
 
@@ -61,7 +61,7 @@ Run the tests with:
 cargo test
 ```
 
-Tested on Windows 11 with MeshLLM 0.80.0: status on a CPU node, Stop and Start against the real background service. Pauses and game mode tested with MeshLLM 0.81.0 on a test node.
+Tested on Windows 11 with MeshLLM 0.80.0: status on a CPU node, Start and, up to the tray 0.4.1, Stop against the real background service. Pauses and game mode tested with MeshLLM 0.81.0 on a test node.
 
 ## Feedback and contributing
 
