@@ -4,6 +4,8 @@
 //! The node itself is left out by process name, so its own inference never
 //! looks like a game, and so is the desktop compositor.
 
+use crate::games::is_left_out;
+
 /// Utilisation, in percent of one engine, that a program must reach for the
 /// GPU to count as busy. The compositor stays under 2 %; a game measured on an
 /// RTX 4070 Ti held 42-70 % of its 3D engine.
@@ -41,7 +43,7 @@ const NOT_GAMES: [&str; 9] = [
 /// Programs whose GPU work is the node's own, the desktop's, or not a game's:
 /// the node, its runtimes, this tray, the compositor, browsers and animated
 /// wallpapers. Compared without case.
-fn is_left_out(program: &str) -> bool {
+fn is_no_game(program: &str) -> bool {
     let program = program.to_ascii_lowercase();
     program == "dwm.exe"
         || NOT_GAMES.contains(&program.as_str())
@@ -60,10 +62,14 @@ fn parse_instance(name: &str) -> Option<(u32, &str)> {
     Some((pid.parse().ok()?, engine))
 }
 
-/// The busiest program at or above the threshold, the node and the desktop
-/// left out. `program_of` names a pid; a pid it cannot name still counts, as
+/// The busiest program at or above the threshold, the node, the desktop and
+/// the user's own `not_games` left out. `program_of` names a pid; a pid it cannot name still counts, as
 /// its pid, since a game that exits mid-read is still a game.
-fn busiest(samples: &[(String, f64)], program_of: impl Fn(u32) -> Option<String>) -> Option<Busy> {
+fn busiest(
+    samples: &[(String, f64)],
+    not_games: &[String],
+    program_of: impl Fn(u32) -> Option<String>,
+) -> Option<Busy> {
     let mut best: Option<Busy> = None;
     for (instance, percent) in samples {
         let Some((pid, engine)) = parse_instance(instance) else {
@@ -73,7 +79,7 @@ fn busiest(samples: &[(String, f64)], program_of: impl Fn(u32) -> Option<String>
             continue;
         }
         let program = program_of(pid).unwrap_or_else(|| format!("pid {pid}"));
-        if is_left_out(&program) {
+        if is_no_game(&program) || is_left_out(&program, not_games) {
             continue;
         }
         if best.as_ref().is_none_or(|busy| *percent > busy.percent) {
@@ -246,10 +252,10 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// The busiest program other than the node, `Ok(None)` when none is busy,
-    /// `Err(())` when the GPU could not be read.
+    /// The busiest program other than the node and `not_games`, `Ok(None)`
+    /// when none is busy, `Err(())` when the GPU could not be read.
     #[cfg(windows)]
-    pub fn busiest(&mut self) -> Result<Option<Busy>, ()> {
+    pub fn busiest(&mut self, not_games: &[String]) -> Result<Option<Busy>, ()> {
         if self.query.is_none() {
             // The first reading of a fresh query has no rate yet.
             self.query = imp::Query::open();
@@ -264,11 +270,13 @@ impl Monitor {
             return Err(());
         };
         let programs = imp::programs();
-        Ok(busiest(&samples, |pid| programs.get(&pid).cloned()))
+        Ok(busiest(&samples, not_games, |pid| {
+            programs.get(&pid).cloned()
+        }))
     }
 
     #[cfg(not(windows))]
-    pub fn busiest(&mut self) -> Result<Option<Busy>, ()> {
+    pub fn busiest(&mut self, _not_games: &[String]) -> Result<Option<Busy>, ()> {
         Err(())
     }
 }
@@ -276,6 +284,13 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn busiest(
+        samples: &[(String, f64)],
+        program_of: impl Fn(u32) -> Option<String>,
+    ) -> Option<Busy> {
+        super::busiest(samples, &[], program_of)
+    }
 
     fn sample(pid: u32, engine: &str, percent: f64) -> (String, f64) {
         (
@@ -354,6 +369,14 @@ mod tests {
     }
 
     #[test]
+    fn a_program_the_user_left_out_does_not_hide_a_game() {
+        let samples = [sample(7, "3D", 60.0), sample(1, "3D", 40.0)];
+        let not_games = ["CrosVM.exe".to_string()];
+        let busy = super::busiest(&samples, &not_games, named).unwrap();
+        assert_eq!(busy.program, "MoonSweepers.exe");
+    }
+
+    #[test]
     fn a_program_that_left_still_counts_by_its_pid() {
         assert_eq!(
             busiest(&[sample(99, "3D", 50.0)], named),
@@ -369,10 +392,10 @@ mod tests {
     fn this_machine_reads_without_failing() {
         let mut monitor = Monitor::default();
         // A runner without a GPU driver may have no GPU Engine counters.
-        if monitor.busiest().is_err() {
+        if monitor.busiest(&[]).is_err() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(monitor.busiest().is_ok());
+        assert!(monitor.busiest(&[]).is_ok());
     }
 }

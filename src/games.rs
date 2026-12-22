@@ -36,16 +36,40 @@ pub fn is_game_path(path: &str) -> bool {
         && !NOT_GAMES.iter().any(|tool| path.contains(tool))
 }
 
+/// Whether the user said `program` is no game. Compared without case.
+pub fn is_left_out(program: &str, not_games: &[String]) -> bool {
+    let program = program.to_lowercase();
+    not_games.iter().any(|name| name.to_lowercase() == program)
+}
+
+/// The program the menu offers to leave out: the one detected now, else the
+/// last one while the game mode it started is still on.
+pub fn to_leave_out(
+    detected: Option<&str>,
+    before: Option<String>,
+    started: bool,
+) -> Option<String> {
+    match detected {
+        // A full-screen game or a process that left has no file name to keep.
+        Some(program) => program
+            .to_lowercase()
+            .ends_with(".exe")
+            .then(|| program.to_string()),
+        None => before.filter(|_| started),
+    }
+}
+
 /// The file name of the first running game, if any: a program from a game
 /// library, else "a full-screen game" when one holds exclusive full screen.
-pub fn running_game() -> Option<String> {
-    imp::library_game()
+/// Those in `not_games` are passed over.
+pub fn running_game(not_games: &[String]) -> Option<String> {
+    imp::library_game(not_games)
         .or_else(|| imp::exclusive_full_screen().then(|| "a full-screen game".into()))
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::is_game_path;
+    use super::{is_game_path, is_left_out};
     use std::mem::size_of;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -79,7 +103,7 @@ mod imp {
         ok.then(|| String::from_utf16_lossy(&buffer[..len as usize]))
     }
 
-    pub fn library_game() -> Option<String> {
+    pub fn library_game(not_games: &[String]) -> Option<String> {
         // SAFETY: plain call; the handle is checked and closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
@@ -95,7 +119,8 @@ mod imp {
             if let Some(path) = image_path(entry.th32ProcessID)
                 && is_game_path(&path)
             {
-                found = Some(path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string());
+                let program = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+                found = (!is_left_out(program, not_games)).then(|| program.to_string());
             }
             // SAFETY: as above.
             more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
@@ -117,7 +142,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn library_game() -> Option<String> {
+    pub fn library_game(_not_games: &[String]) -> Option<String> {
         None
     }
 
@@ -166,6 +191,26 @@ mod tests {
     #[test]
     fn this_machine_answers_without_failing() {
         // Whatever runs here, the probe returns instead of failing.
-        let _ = running_game();
+        let _ = running_game(&[]);
+    }
+
+    #[test]
+    fn the_user_can_leave_a_program_out() {
+        let not_games = ["OBS64.exe".to_string()];
+        assert!(is_left_out("obs64.exe", &not_games));
+        assert!(!is_left_out("obs32.exe", &not_games));
+        assert!(!is_left_out("obs64.exe", &[]));
+    }
+
+    #[test]
+    fn the_menu_offers_the_program_that_started_game_mode() {
+        let obs = || Some("obs64.exe".to_string());
+        assert_eq!(to_leave_out(Some("obs64.exe"), None, false), obs());
+        // Still there during the quiet minute, gone with game mode.
+        assert_eq!(to_leave_out(None, obs(), true), obs());
+        assert_eq!(to_leave_out(None, obs(), false), None);
+        // Nothing to write down, and not the one before by mistake.
+        assert_eq!(to_leave_out(Some("a full-screen game"), obs(), true), None);
+        assert_eq!(to_leave_out(Some("pid 99"), None, true), None);
     }
 }
