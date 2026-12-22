@@ -14,6 +14,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 - **Quit** no longer leaves the node paused, or without its models, for a reason only the tray could see end: it lifts a pause on battery or until you are away, and loads back the models of a game mode it started by itself. While the game still runs they stay unloaded, and the tray loads them back after the game, the next time it starts.
 - Windows restarted while an automatic game mode was on, or after **Quit** during a game, no longer makes the tray unload the models the node has just loaded, then load them back a minute later. It leaves them alone until it sees a game.
 - A pause the node refused to lift once is lifted on a later try, instead of staying until the node restarts.
+- **Stop node** lets the node's models finish the requests they are answering, for 30 seconds at most, instead of cutting them. It ends only the node the icon watches: before, it ended every node of the PC. With `MESH_LLM_TRAY_CONSOLE_PORT` set to another port, **Start node** no longer starts the background service's node instead.
 
 ## 0.4.1 (2026-12-22)
 

@@ -1,6 +1,7 @@
 //! When the tray asks the node to stop taking work: pure decisions, no I/O,
 //! so every case is a unit test.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// The pause the user picked from the menu.
@@ -267,6 +268,54 @@ pub fn ask_load(asked: Option<Asked>) -> AskLoad {
     }
 }
 
+/// How long Stop lets the node finish its requests: as long as the node itself
+/// gives them when it unloads a model.
+pub const STOP_PATIENCE: Duration = Duration::from_secs(30);
+
+/// What Stop does on one poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopStep {
+    /// Unload these: the node gives a model no new request, and lets those it
+    /// is answering finish.
+    Unload(Vec<Model>),
+    Wait,
+    /// End the node.
+    End,
+}
+
+/// `models` is `None` when the node does not answer, and `unloads` what it was
+/// asked to unload.
+pub fn stop_step(
+    since: Duration,
+    models: Option<&[Model]>,
+    unloads: &HashMap<String, Asked>,
+) -> StopStep {
+    if since >= STOP_PATIENCE {
+        return StopStep::End;
+    }
+    let Some(models) = models else {
+        // Too busy for one poll, or stuck: only worth waiting for an unload.
+        return if unloads.values().any(|asked| asked.pending()) {
+            StopStep::Wait
+        } else {
+            StopStep::End
+        };
+    };
+    let ask: Vec<Model> = models
+        .iter()
+        .filter(|model| !model.leaving && !unloads.contains_key(&model.target))
+        .cloned()
+        .collect();
+    if !ask.is_empty() {
+        StopStep::Unload(ask)
+    } else if models.iter().any(|model| model.leaving) {
+        StopStep::Wait
+    } else {
+        // All gone, or the node refused to unload the rest.
+        StopStep::End
+    }
+}
+
 /// How long another program must keep the GPU busy before automatic game
 /// mode starts: two polls, so a loading screen or a short benchmark spike in
 /// a browser does not unload the models.
@@ -376,6 +425,56 @@ mod tests {
             idle: Duration::ZERO,
             away_after: 10 * MIN,
         }
+    }
+
+    #[test]
+    fn stop_waits_for_the_requests_to_finish_and_no_longer() {
+        let model = |target: &str, leaving| Model {
+            name: "m".into(),
+            target: target.into(),
+            leaving,
+        };
+        let asked = |answered| Asked {
+            ago: Duration::from_secs(1),
+            tries: 1,
+            answered,
+        };
+        let step = |secs, models: Option<&[Model]>, unloads: &HashMap<String, Asked>| {
+            stop_step(Duration::from_secs(secs), models, unloads)
+        };
+        let ready = [model("1", false), model("2", false)];
+        let none = HashMap::new();
+        assert_eq!(
+            step(0, Some(&ready), &none),
+            StopStep::Unload(ready.to_vec())
+        );
+        // One is gone, the other still answers a request.
+        let sent = HashMap::from([("1".into(), asked(true)), ("2".into(), asked(false))]);
+        let busy = [model("2", true)];
+        assert_eq!(step(5, Some(&busy), &sent), StopStep::Wait);
+        assert_eq!(step(5, None, &sent), StopStep::Wait);
+        assert_eq!(step(6, Some(&[]), &sent), StopStep::End);
+        // The time is up, whatever still runs.
+        assert_eq!(step(30, Some(&busy), &sent), StopStep::End);
+        assert_eq!(step(30, None, &sent), StopStep::End);
+        assert_eq!(step(30, Some(&ready), &none), StopStep::End);
+        // One that was still loading at the click.
+        let late = [model("2", true), model("3", false)];
+        assert_eq!(
+            step(7, Some(&late), &sent),
+            StopStep::Unload(vec![model("3", false)])
+        );
+        // One the node refuses to unload does not hold the rest up.
+        let refused = HashMap::from([("2".into(), asked(true))]);
+        assert_eq!(step(7, Some(&[model("2", false)]), &refused), StopStep::End);
+    }
+
+    #[test]
+    fn stop_does_not_wait_for_a_node_with_nothing_to_finish() {
+        let none = HashMap::new();
+        // Stuck: it does not even answer.
+        assert_eq!(stop_step(Duration::ZERO, None, &none), StopStep::End);
+        assert_eq!(stop_step(Duration::ZERO, Some(&[]), &none), StopStep::End);
     }
 
     #[test]

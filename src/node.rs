@@ -1,8 +1,8 @@
-//! The local MeshLLM node, seen from outside: whether it answers, the
-//! commands a person would type to open, start or stop it, and its local
-//! activity API.
+//! The local MeshLLM node, seen from outside: whether it answers, how to
+//! open, start or stop it, and its local activity API.
 
 use crate::policy::Model;
+use crate::process::{self, Process};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -13,6 +13,8 @@ use std::time::Duration;
 const DEFAULT_CONSOLE_PORT: u16 = 3131;
 /// The scheduled task `mesh-llm setup --service` installs on Windows.
 const SERVICE_TASK: &str = "mesh-llm";
+/// How long a node or its service gets to exit once told to.
+const END_WAIT: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -47,8 +49,19 @@ fn connect() -> std::io::Result<TcpStream> {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300))
 }
 
-/// Whether setup installed the background service, so Start has something to run.
-pub fn service_installed() -> bool {
+/// Whether the node watched is the one the background service runs. The
+/// service gives its node no `--console`, so that one is on the default port.
+pub fn is_the_services() -> bool {
+    console_port() == DEFAULT_CONSOLE_PORT
+}
+
+/// Whether Start has something to run: setup installed the background service,
+/// and it runs the node watched here.
+pub fn can_start() -> bool {
+    is_the_services() && service_installed()
+}
+
+fn service_installed() -> bool {
     hidden("schtasks")
         .args(["/Query", "/TN", SERVICE_TASK])
         .status()
@@ -65,23 +78,94 @@ pub fn open_console() {
 
 /// Start the background service setup installed.
 pub fn start() {
+    if !is_the_services() {
+        return;
+    }
     let _ = hidden("schtasks")
         .args(["/Run", "/TN", SERVICE_TASK])
         .spawn();
 }
 
-/// Stop the node the way a person would: `mesh-llm stop` ends the service
-/// first, so its supervisor cannot restart the node.
-pub fn stop() {
-    if let Some(exe) = mesh_llm_exe() {
-        let _ = hidden(exe).arg("stop").spawn();
+/// The node behind the console port, as Stop found it.
+pub struct Serving {
+    process: Process,
+    /// The service host that runs it, and would start it again.
+    service: Option<Process>,
+}
+
+/// The node to stop: the process that listens on the console port, not the one
+/// an `owner.json` names, since two nodes asked for the same port both write it
+/// there. `None` when it is no node of its own, or not this user's to end.
+pub fn serving() -> Option<Serving> {
+    let process = Process::open(process::listener(console_port())?)?;
+    if !process::is_node(&process.program()?) {
+        return None;
+    }
+    let service = service_host().filter(|host| process.parent() == Some(host.pid()));
+    Some(Serving { process, service })
+}
+
+impl Serving {
+    #[cfg(all(test, windows))]
+    pub fn of(pid: u32) -> Option<Self> {
+        let process = Process::open(pid)?;
+        Some(Self {
+            process,
+            service: None,
+        })
+    }
+
+    /// End this node the way `mesh-llm stop` does, which would end every other
+    /// node of the PC too. True once it has exited.
+    pub fn end(&self) -> bool {
+        if let Some(host) = &self.service {
+            // The host starts its node again unless the task ends first, and
+            // takes the node down with it.
+            let _ = hidden("schtasks")
+                .args(["/End", "/TN", SERVICE_TASK])
+                .status();
+            if !host.gone_within(END_WAIT) {
+                force(host);
+            }
+            if self.process.gone_within(END_WAIT) {
+                return true;
+            }
+        }
+        force(&self.process);
+        self.process.gone_within(END_WAIT)
     }
 }
 
-/// The `mesh-llm.exe` to drive the node with: the very binary the node runs
-/// (its `owner.json` records it), so an older install on PATH never gets to
-/// stop a newer node; else the one on PATH, else install.ps1's default.
-pub fn mesh_llm_exe() -> Option<PathBuf> {
+/// End a process and those it started. A node has no window to close, so
+/// Windows only ends it by force.
+fn force(process: &Process) {
+    let _ = hidden("taskkill")
+        .args(["/PID", &process.pid().to_string(), "/T", "/F"])
+        .status();
+}
+
+/// The host of the background service, which records itself as it starts.
+fn service_host() -> Option<Process> {
+    let record = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join("mesh-llm")
+        .join("logs")
+        .join("service-host.pid");
+    let (pid, started_at_unix) = service_record(&std::fs::read_to_string(record).ok()?)?;
+    let host = Process::open(pid)?;
+    // The id may be another process's by now.
+    (host.started_at_unix()?.abs_diff(started_at_unix) <= 2).then_some(host)
+}
+
+/// The process id and start time in a service host record.
+fn service_record(record: &str) -> Option<(u32, i64)> {
+    let mut fields = record.split_whitespace();
+    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+}
+
+/// The `mesh-llm.exe` to load and unload models with: the very binary the node
+/// runs (its `owner.json` records it), so an older install on PATH never drives
+/// a newer node; else the one on PATH, else install.ps1's default.
+fn mesh_llm_exe() -> Option<PathBuf> {
     running_node_exe().or_else(installed_exe)
 }
 
@@ -308,6 +392,16 @@ mod tests {
             ]
         );
         assert_eq!(models_in(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn the_service_host_record_reads() {
+        assert_eq!(
+            service_record("4312 1797876778\n"),
+            Some((4312, 1_797_876_778))
+        );
+        assert_eq!(service_record(""), None);
+        assert_eq!(service_record("4312"), None);
     }
 
     #[test]
