@@ -196,26 +196,36 @@ fn models_in(runtime: &serde_json::Value) -> Option<Vec<Model>> {
 /// `mesh-llm unload <target>`, which frees the model's memory. The command
 /// reads the owner-control credential the node keeps for its owner.
 pub fn unload(target: &str) -> Option<Child> {
-    model_command("unload", target)
+    watched("unload", target)
 }
 
 /// `mesh-llm load <model>`. Loading can outlast the command's own wait; the
 /// node finishes it anyway.
 pub fn load(model: &str) -> Option<Child> {
-    model_command("load", model)
+    watched("load", model)
+}
+
+/// The same as the tray quits: with nobody left to read its output, a piped
+/// command could die on the first line it writes. True when it started.
+pub fn load_unwatched(model: &str) -> bool {
+    model_command("load", model).is_some_and(|mut command| command.spawn().is_ok())
 }
 
 /// The command runs in the background; its output is piped so the caller
 /// can log why it failed.
-fn model_command(verb: &str, model: &str) -> Option<Child> {
-    let exe = mesh_llm_exe()?;
-    let port = console_port().to_string();
-    hidden(exe)
-        .args([verb, model, "--port", port.as_str()])
+fn watched(verb: &str, model: &str) -> Option<Child> {
+    model_command(verb, model)?
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()
+}
+
+fn model_command(verb: &str, model: &str) -> Option<Command> {
+    let port = console_port().to_string();
+    let mut command = hidden(mesh_llm_exe()?);
+    command.args([verb, model, "--port", port.as_str()]);
+    Some(command)
 }
 
 /// One HTTP/1.1 request to the console port; the status and body.

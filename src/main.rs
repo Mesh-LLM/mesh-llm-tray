@@ -167,6 +167,33 @@ impl Drawn {
     }
 }
 
+impl Shown {
+    fn new(settings: &Settings) -> Self {
+        // Models still to see back were asked for by the tray that ran
+        // before, maybe a second ago: the node may be loading them now.
+        let asked_before = if settings.game_mode {
+            &[]
+        } else {
+            settings.game_models.as_slice()
+        };
+        Self {
+            // An override still set by an earlier run is the tray's to lift.
+            held: true,
+            unloads: HashMap::new(),
+            loads: asked_before
+                .iter()
+                .map(|model| (model.clone(), Request::sent(None, Arc::default())))
+                .collect(),
+            gpu: gpu::Monitor::default(),
+            gpu_since: None,
+            auto_armed: true,
+            // The game may have exited while no tray was there to see it.
+            game_seen: settings.game_mode_by_tray.then(Instant::now),
+            detected: None,
+        }
+    }
+}
+
 /// A `mesh-llm load` or `unload` sent to the node.
 struct Request {
     at: Instant,
@@ -389,6 +416,19 @@ fn apply(click: Click, settings: &Settings) -> Settings {
     next
 }
 
+/// The settings Quit leaves. A game mode the tray started ends with it, since
+/// nobody would be left to see the game exit; one the user started is theirs.
+/// While the game runs it stays on, so the models do not come back in the
+/// middle of it: the next tray ends it.
+fn before_quit(settings: &Settings, game_runs: bool) -> Settings {
+    let by_tray = settings.game_mode_by_tray && game_runs;
+    Settings {
+        game_mode: settings.game_mode && (by_tray || !settings.game_mode_by_tray),
+        game_mode_by_tray: by_tray,
+        ..settings.clone()
+    }
+}
+
 /// Whether automatic game mode may still start by itself after a click.
 fn armed(was_armed: bool, before: &Settings, after: &Settings) -> bool {
     if before.game_mode && !after.game_mode {
@@ -430,17 +470,7 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
         Some(false) => log("start with Windows: could not replace the older copy"),
         None => {}
     }
-    let mut shown = Shown {
-        // An override still set by an earlier run is the tray's to lift.
-        held: true,
-        unloads: HashMap::new(),
-        loads: HashMap::new(),
-        gpu: gpu::Monitor::default(),
-        gpu_since: None,
-        auto_armed: true,
-        game_seen: None,
-        detected: None,
-    };
+    let mut shown = Shown::new(&settings);
     loop {
         let view = refresh(to_loop, &mut settings, &mut shown);
         let _ = to_loop.send_event(UserEvent::View(view));
@@ -469,7 +499,51 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
                     let _ = to_loop.send_event(UserEvent::Autostart(autostart::is_enabled()));
                 }
                 Order::Refresh => {}
-                Order::Quit => return,
+                Order::Quit => {
+                    quit(&settings, &shown);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Give back what the tray would have given back later: the pauses that end by
+/// themselves, and the models of a game mode it started, once its game is over.
+fn quit(settings: &Settings, shown: &Shown) {
+    let game_runs = matches!(shown.gpu_since, Some((true, _)))
+        || games::running_game(&settings.not_games).is_some();
+    let last = before_quit(settings, game_runs);
+    if last.game_mode_by_tray {
+        log("quitting: a game still runs, its models stay unloaded until the next start");
+    }
+    if last != *settings {
+        log("quitting: the game mode the tray started ends");
+        if !last.save() {
+            log("settings: could not save");
+        }
+    }
+    if shown.held && !policy::holds_without_the_tray(last.pause, last.game_mode) {
+        log(if node::set_held(false) {
+            "quitting: activity override lifted"
+        } else {
+            "quitting: could not lift the activity override"
+        });
+    }
+    if last.game_mode || last.game_models.is_empty() {
+        return;
+    }
+    let loads = asked(&shown.loads);
+    let Some(models) = listed(&asked(&shown.unloads)) else {
+        return;
+    };
+    // The node takes requests in turn, so a load sent while it still unloads
+    // the model waits for its turn. The next tray checks they came back.
+    for name in policy::missing(&models, &last.game_models) {
+        if loads.get(&name).is_none_or(|asked| !asked.pending()) {
+            log(&format!("quitting: loading {name}"));
+            if !node::load_unwatched(&name) {
+                log(&format!("load {name}: mesh-llm could not be started"));
             }
         }
     }
@@ -517,15 +591,17 @@ fn refresh(
     let mut activity = running.then(node::activity).flatten();
     if let Some(now) = activity {
         let want = decision.hold.is_some();
+        let mut lifted = !now.held;
         if (want && !now.held) || (!want && shown.held && now.held) {
             if node::set_held(want) {
+                lifted = true;
                 log(&format!("activity override held: {want}"));
             } else {
                 log(&format!("activity override: could not set {want}"));
             }
             activity = node::activity();
         }
-        shown.held = want;
+        shown.held = policy::still_to_lift(want, shown.held, lifted);
     }
     let local = if running {
         game_mode(settings, shown)
@@ -654,6 +730,17 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
     save(settings, to_loop);
 }
 
+/// The node's models, those it was asked to unload marked as leaving.
+fn listed(unloads: &HashMap<String, Asked>) -> Option<Vec<policy::Model>> {
+    let mut models = node::local_models()?;
+    for model in &mut models {
+        model.leaving |= unloads
+            .get(&model.target)
+            .is_some_and(|asked| asked.pending());
+    }
+    Some(models)
+}
+
 /// Unload the node's models in game mode, load them back after it, and ask
 /// again until the node lists them.
 fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
@@ -661,14 +748,9 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
     // it unloaded it.
     let unloads = asked(&shown.unloads);
     let loads = asked(&shown.loads);
-    let Some(mut models) = node::local_models() else {
+    let Some(models) = listed(&unloads) else {
         return Local::Unknown;
     };
-    for model in &mut models {
-        model.leaving |= unloads
-            .get(&model.target)
-            .is_some_and(|asked| asked.pending());
-    }
     // Forget what is settled. A request the node may still be carrying out
     // stays, whatever was clicked since, so it is never sent twice.
     let missing = policy::missing(&models, &settings.game_models);
@@ -991,6 +1073,87 @@ mod tests {
         };
         let ended = apply(Click::GameMode, &by_tray);
         assert!(!ended.game_mode && !ended.game_mode_by_tray);
+    }
+
+    #[test]
+    fn quit_ends_only_the_game_mode_the_tray_started() {
+        let by_hand = Settings {
+            game_mode: true,
+            game_models: vec!["a".into()],
+            pause: Pause::Indefinite,
+            ..Settings::default()
+        };
+        assert_eq!(before_quit(&by_hand, false), by_hand);
+        assert_eq!(before_quit(&by_hand, true), by_hand);
+        let by_tray = Settings {
+            game_mode_by_tray: true,
+            ..by_hand
+        };
+        let last = before_quit(&by_tray, false);
+        assert!(!last.game_mode && !last.game_mode_by_tray);
+        // Still to see back at the next start.
+        assert_eq!(last.game_models, by_tray.game_models);
+    }
+
+    #[test]
+    fn a_game_that_outlives_the_tray_gets_its_models_back_from_the_next_one() {
+        let playing = Settings {
+            auto_game_mode: true,
+            game_mode: true,
+            game_mode_by_tray: true,
+            game_models: vec!["a".into()],
+            ..Settings::default()
+        };
+        // Quit during the game changes nothing on disk, so loads nothing.
+        let mut next = before_quit(&playing, true);
+        assert_eq!(next, playing);
+        // The next tray waits for the game, then ends the game mode.
+        let shown = Shown::new(&next);
+        let poll = |game_running, gpu| {
+            policy::auto_game(AutoInputs {
+                enabled: next.auto_game_mode,
+                game_mode: next.game_mode,
+                started_by_tray: next.game_mode_by_tray,
+                armed: shown.auto_armed,
+                gpu: Some(gpu),
+                game_running,
+                game_gone_for: None,
+                quiet_after: next.game_quiet(),
+            })
+        };
+        assert_eq!(poll(true, Gpu::BusyFor(Duration::ZERO)), AutoStep::Stay);
+        assert_eq!(poll(false, Gpu::QuietFor(Duration::ZERO)), AutoStep::Stay);
+        assert_eq!(poll(false, Gpu::QuietFor(next.game_quiet())), AutoStep::End);
+        // And asks for the models at once.
+        next.game_mode = false;
+        let plan = policy::game_plan(next.game_mode, &[], &next.game_models);
+        assert_eq!(plan.load, ["a"]);
+        let loads = asked(&shown.loads);
+        assert_eq!(policy::ask_load(loads.get("a").copied()), AskLoad::Now);
+    }
+
+    #[test]
+    fn a_new_tray_does_not_load_again_what_the_last_one_asked_for() {
+        let mut settings = Settings {
+            game_models: vec!["a".into()],
+            ..Settings::default()
+        };
+        let loads = asked(&Shown::new(&settings).loads);
+        assert_eq!(policy::ask_load(loads.get("a").copied()), AskLoad::Wait);
+        // During game mode nothing was asked for yet.
+        settings.game_mode = true;
+        assert!(Shown::new(&settings).loads.is_empty());
+    }
+
+    #[test]
+    fn a_new_tray_can_end_a_game_mode_whose_game_it_never_saw() {
+        let mut settings = Settings {
+            game_mode: true,
+            ..Settings::default()
+        };
+        assert!(Shown::new(&settings).game_seen.is_none());
+        settings.game_mode_by_tray = true;
+        assert!(Shown::new(&settings).game_seen.is_some());
     }
 
     #[test]
