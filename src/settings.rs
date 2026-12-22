@@ -3,6 +3,7 @@
 
 use crate::policy::Pause;
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -137,10 +138,19 @@ fn path() -> Option<PathBuf> {
     )
 }
 
+/// Write beside the file, then rename over it: a power cut leaves either the
+/// old settings or the new ones, never half a file read back as the defaults.
 fn write(path: &Path, text: &str) -> bool {
+    let temp = path.with_extension("json.tmp");
+    let write_temp = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    };
     path.parent()
         .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
-        && std::fs::write(path, text).is_ok()
+        && write_temp().is_ok()
+        && std::fs::rename(&temp, path).is_ok()
 }
 
 #[cfg(test)]
@@ -219,6 +229,20 @@ mod tests {
         assert!(write(&file, &Settings::default().to_json()));
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(Settings::parse(&text), Settings::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_save_that_fails_keeps_the_settings_already_there() {
+        let dir = std::env::temp_dir().join(format!("mesh-llm-tray-atomic-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        assert!(write(&file, "old"));
+        assert!(write(&file, "new"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert!(!dir.join("settings.json.tmp").exists());
+        // A folder in the way of the temporary file stops the write early.
+        std::fs::create_dir(dir.join("settings.json.tmp")).unwrap();
+        assert!(!write(&file, "newer"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

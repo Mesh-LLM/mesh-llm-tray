@@ -4,7 +4,12 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+## 0.4.0 (2026-12-22)
+
 - **Game mode when a game uses the GPU** (off by default): game mode starts by itself when another program keeps the GPU busy, and ends a minute after the GPU is quiet again if the tray started it. A game installed by Steam, Epic, GOG, the Xbox app, EA, Ubisoft or Riot, or a program in exclusive full screen, starts it at once and keeps it on while the game runs, even quiet in a menu. `game_quiet_secs` in `settings.json` sets the quiet delay (60 s by default).
+- Running a new version is enough to update: with **Start with Windows** ticked, it replaces the older copy Windows starts at sign-in, which used to come back after a restart.
+- The menu no longer freezes for seconds when the node is slow to answer: everything that waits for the node now runs outside the menu's thread.
+- A power cut while the settings are being saved no longer resets them, nor loses the models game mode has to load back.
 
 ## 0.3.0 (2026-12-18)
 
