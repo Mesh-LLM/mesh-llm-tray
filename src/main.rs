@@ -54,10 +54,12 @@ enum Order {
 }
 
 /// A click on an item that changes the settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Click {
     GameMode,
     AutoGame,
+    /// The program that looked like a game is none.
+    NotAGame(String),
     Pause(Pause),
     OnBattery,
     AwayAfter(u64),
@@ -68,6 +70,8 @@ struct View {
     state: NodeState,
     label: &'static str,
     activity: String,
+    /// The program that looks like a game.
+    detected: Option<String>,
     can_start: bool,
     can_stop: bool,
 }
@@ -80,6 +84,7 @@ struct Items {
     stop: MenuItem,
     game_mode: CheckMenuItem,
     auto_game: CheckMenuItem,
+    not_a_game: MenuItem,
     pause: CheckMenuItem,
     until_away: CheckMenuItem,
     on_battery: CheckMenuItem,
@@ -122,6 +127,44 @@ struct Shown {
     /// When a game was last running for sure, so its exit can end game mode
     /// even when the GPU cannot be read.
     game_seen: Option<Instant>,
+    /// The program the menu offers to leave out.
+    detected: Option<String>,
+}
+
+/// What the icon shows for sure: only what Windows took.
+#[derive(Default)]
+struct Drawn {
+    state: Option<NodeState>,
+    tooltip: Option<String>,
+    /// How many views in a row it refused.
+    refused: u32,
+}
+
+impl Drawn {
+    /// Bring the icon to a view. What Windows refuses, as when the taskbar is
+    /// not there yet at sign-in, is tried again at the next view. True when it
+    /// has refused for so long that the icon needs creating again: after 4
+    /// views, then 8, 16 and so on, since the taskbar may be gone for good.
+    fn update(
+        &mut self,
+        state: NodeState,
+        tooltip: &str,
+        set_icon: impl FnOnce() -> bool,
+        set_tooltip: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.state != Some(state) && set_icon() {
+            self.state = Some(state);
+        }
+        if self.tooltip.as_deref() != Some(tooltip) && set_tooltip() {
+            self.tooltip = Some(tooltip.to_string());
+        }
+        if self.state == Some(state) && self.tooltip.as_deref() == Some(tooltip) {
+            self.refused = 0;
+            return false;
+        }
+        self.refused += 1;
+        self.refused >= 4 && self.refused.is_power_of_two()
+    }
 }
 
 /// A `mesh-llm load` or `unload` sent to the node.
@@ -186,6 +229,7 @@ fn main() {
         stop: MenuItem::new("Stop node", false, None),
         game_mode: CheckMenuItem::new("Game mode (free the GPU)", true, false, None),
         auto_game: CheckMenuItem::new("Game mode when a game uses the GPU", true, false, None),
+        not_a_game: MenuItem::new("Not a game", false, None),
         pause: CheckMenuItem::new("Pause", true, false, None),
         until_away: CheckMenuItem::new("Pause until I am away", true, false, None),
         on_battery: CheckMenuItem::new("Pause on battery", true, false, None),
@@ -198,8 +242,11 @@ fn main() {
         let _ = items.away.append(item);
     }
     items.show(&settings);
+    let menu = Menu::new();
     let mut tray: Option<TrayIcon> = None;
-    let mut drawn: Option<(NodeState, String)> = None;
+    let mut drawn = Drawn::default();
+    // The program the menu names, so a click is about the one it showed.
+    let mut detected: Option<String> = None;
 
     let (orders, inbox) = mpsc::channel();
     // Never sent on: it closes when the worker is done.
@@ -220,7 +267,6 @@ fn main() {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let menu = Menu::new();
                 let _ = menu.append_items(&[
                     &items.status,
                     &items.activity,
@@ -231,6 +277,7 @@ fn main() {
                     &PredefinedMenuItem::separator(),
                     &items.game_mode,
                     &items.auto_game,
+                    &items.not_a_game,
                     &items.pause,
                     &items.until_away,
                     &items.on_battery,
@@ -239,14 +286,7 @@ fn main() {
                     &items.autostart,
                     &items.quit,
                 ]);
-                tray = TrayIconBuilder::new()
-                    .with_menu(Box::new(menu))
-                    .with_tooltip("MeshLLM")
-                    .with_icon(icon::for_state(NodeState::Stopped))
-                    .build()
-                    .inspect_err(|error| log(&format!("tray icon not created: {error}")))
-                    .ok();
-                log(&format!("tray icon created: {}", tray.is_some()));
+                tray = create_icon(&menu);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id == items.open.id() {
@@ -264,7 +304,7 @@ fn main() {
                     let _ = worker_done.recv_timeout(QUIT_WAIT);
                     *control_flow = ControlFlow::Exit;
                     return;
-                } else if let Some(click) = click(&event, &items) {
+                } else if let Some(click) = click(&event, &items, detected.as_deref()) {
                     let _ = orders.send(Order::Click(click));
                 }
                 let _ = orders.send(Order::Refresh);
@@ -272,19 +312,41 @@ fn main() {
             Event::UserEvent(UserEvent::Ticks(settings)) => items.show(&settings),
             Event::UserEvent(UserEvent::Autostart(on)) => items.autostart.set_checked(on),
             Event::UserEvent(UserEvent::View(view)) => {
-                draw(tray.as_ref(), &items, &view, &mut drawn);
+                if draw(tray.as_ref(), &items, &view, &mut drawn) {
+                    // Changing an icon Windows never added always fails.
+                    log("the taskbar does not take the icon: creating it again");
+                    tray = None;
+                    tray = create_icon(&menu);
+                    (drawn.state, drawn.tooltip) = (None, None);
+                }
+                detected = view.detected;
             }
             _ => {}
         }
     });
 }
 
+/// Put the icon in the notification area.
+fn create_icon(menu: &Menu) -> Option<TrayIcon> {
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu.clone()))
+        .with_tooltip("MeshLLM")
+        .with_icon(icon::for_state(NodeState::Stopped))
+        .build()
+        .inspect_err(|error| log(&format!("tray icon not created: {error}")))
+        .ok();
+    log(&format!("tray icon created: {}", tray.is_some()));
+    tray
+}
+
 /// The settings item a click was on, if it was one.
-fn click(event: &MenuEvent, items: &Items) -> Option<Click> {
+fn click(event: &MenuEvent, items: &Items, detected: Option<&str>) -> Option<Click> {
     if event.id == items.game_mode.id() {
         Some(Click::GameMode)
     } else if event.id == items.auto_game.id() {
         Some(Click::AutoGame)
+    } else if event.id == items.not_a_game.id() {
+        detected.map(|program| Click::NotAGame(program.to_string()))
     } else if event.id == items.pause.id() {
         Some(Click::Pause(Pause::Indefinite))
     } else if event.id == items.until_away.id() {
@@ -310,6 +372,15 @@ fn apply(click: Click, settings: &Settings) -> Settings {
             next.game_mode_by_tray = false;
         }
         Click::AutoGame => next.auto_game_mode = !settings.auto_game_mode,
+        Click::NotAGame(program) => {
+            if !games::is_left_out(&program, &next.not_games) {
+                next.not_games.push(program);
+            }
+            if settings.game_mode_by_tray {
+                next.game_mode = false;
+                next.game_mode_by_tray = false;
+            }
+        }
         Click::Pause(pause) if settings.pause == pause => next.pause = Pause::Off,
         Click::Pause(pause) => next.pause = pause,
         Click::OnBattery => next.pause_on_battery = !settings.pause_on_battery,
@@ -328,28 +399,27 @@ fn armed(was_armed: bool, before: &Settings, after: &Settings) -> bool {
     was_armed || (after.auto_game_mode && !before.auto_game_mode)
 }
 
-/// Update the icon, tooltip and menu.
-fn draw(
-    tray: Option<&TrayIcon>,
-    items: &Items,
-    view: &View,
-    drawn: &mut Option<(NodeState, String)>,
-) {
+/// Update the icon, tooltip and menu. True when the icon needs creating again.
+fn draw(tray: Option<&TrayIcon>, items: &Items, view: &View, drawn: &mut Drawn) -> bool {
     items.open.set_enabled(view.state == NodeState::Running);
     items.start.set_enabled(view.can_start);
     items.stop.set_enabled(view.can_stop);
     items.status.set_text(view.label);
     items.activity.set_text(&view.activity);
+    items.not_a_game.set_enabled(view.detected.is_some());
+    items.not_a_game.set_text(match &view.detected {
+        // A lone `&` would underline the next letter instead of showing.
+        Some(program) => format!("Not a game: {}", program.replace('&', "&&")),
+        None => "Not a game (none detected)".into(),
+    });
     let tooltip = format!("{}\n{}", view.label, view.activity);
-    if let Some(tray) = tray {
-        if drawn.as_ref().is_none_or(|(state, _)| *state != view.state) {
-            let _ = tray.set_icon(Some(icon::for_state(view.state)));
-        }
-        if drawn.as_ref().is_none_or(|(_, text)| *text != tooltip) {
-            let _ = tray.set_tooltip(Some(&tooltip));
-        }
-    }
-    *drawn = Some((view.state, tooltip));
+    let icon = Some(icon::for_state(view.state));
+    drawn.update(
+        view.state,
+        &tooltip,
+        || tray.is_some_and(|tray| tray.set_icon(icon).is_ok()),
+        || tray.is_some_and(|tray| tray.set_tooltip(Some(&tooltip)).is_ok()),
+    )
 }
 
 /// The worker: owns the settings, polls the node, and carries out the clicks
@@ -369,6 +439,7 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
         gpu_since: None,
         auto_armed: true,
         game_seen: None,
+        detected: None,
     };
     loop {
         let view = refresh(to_loop, &mut settings, &mut shown);
@@ -381,8 +452,12 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
         for order in std::iter::once(first).chain(orders.try_iter()) {
             match order {
                 Order::Click(click) => {
+                    // Another game may still start it at once.
+                    let not_a_game = matches!(click, Click::NotAGame(_));
                     let changed = apply(click, &settings);
-                    shown.auto_armed = armed(shown.auto_armed, &settings, &changed);
+                    if !not_a_game {
+                        shown.auto_armed = armed(shown.auto_armed, &settings, &changed);
+                    }
                     settings = changed;
                     save(&settings, to_loop);
                 }
@@ -464,6 +539,7 @@ fn refresh(
         state,
         label,
         activity: activity_label(decision.hold, activity, local),
+        detected: shown.detected.clone(),
         can_start: !running && service,
         can_stop: running && node::mesh_llm_exe().is_some(),
     }
@@ -488,10 +564,11 @@ enum Local {
 fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, shown: &mut Shown) {
     if !settings.auto_game_mode && !settings.game_mode_by_tray {
         shown.gpu_since = None;
+        shown.detected = None;
         return;
     }
     let now = Instant::now();
-    let game = games::running_game();
+    let game = games::running_game(&settings.not_games);
     if game.is_some() {
         shown.game_seen = Some(now);
     } else if !settings.game_mode && shown.auto_armed {
@@ -504,7 +581,7 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
         shown.game_seen.map(|at| now - at)
     };
     let mut program = game.clone();
-    let gpu = match shown.gpu.busiest() {
+    let gpu = match shown.gpu.busiest(&settings.not_games) {
         Ok(busy) => {
             // A running game counts as a busy GPU, so the quiet delay only
             // starts once it has exited.
@@ -530,6 +607,11 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
             None
         }
     };
+    shown.detected = games::to_leave_out(
+        program.as_deref(),
+        shown.detected.take(),
+        settings.game_mode_by_tray,
+    );
     let mut inputs = AutoInputs {
         enabled: settings.auto_game_mode,
         game_mode: settings.game_mode,
@@ -861,6 +943,43 @@ mod tests {
         let twice = apply(Click::OnBattery, &apply(Click::OnBattery, &start));
         assert_eq!(twice, start);
         assert_eq!(apply(Click::AwayAfter(30), &start).away_after_mins, 30);
+    }
+
+    #[test]
+    fn a_program_left_out_ends_the_game_mode_it_started() {
+        let by_tray = Settings {
+            game_mode: true,
+            game_mode_by_tray: true,
+            ..Settings::default()
+        };
+        let click = || Click::NotAGame("obs64.exe".into());
+        let ended = apply(click(), &by_tray);
+        assert!(!ended.game_mode && !ended.game_mode_by_tray);
+        assert_eq!(ended.not_games, ["obs64.exe"]);
+        // A second click adds nothing, and a game mode set by hand stays.
+        let by_hand = Settings {
+            game_mode: true,
+            ..ended
+        };
+        assert_eq!(apply(click(), &by_hand), by_hand);
+    }
+
+    #[test]
+    fn what_the_taskbar_refused_is_drawn_again() {
+        let mut drawn = Drawn::default();
+        let running = NodeState::Running;
+        assert!(!drawn.update(running, "up", || false, || true));
+        assert_eq!(drawn.state, None);
+        // The icon again, the tooltip it took is left alone.
+        assert!(!drawn.update(running, "up", || true, || panic!("already drawn")));
+        assert_eq!(drawn.state, Some(running));
+        assert!(!drawn.update(running, "up", || panic!("drawn"), || panic!("drawn")));
+        // An icon Windows never added is created again, ever less often.
+        let mut drawn = Drawn::default();
+        let again: Vec<u32> = (1..=40)
+            .filter(|_| drawn.update(running, "up", || false, || false))
+            .collect();
+        assert_eq!(again, [4, 8, 16, 32]);
     }
 
     #[test]

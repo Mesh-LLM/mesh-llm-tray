@@ -27,6 +27,8 @@ pub struct Settings {
     /// Seconds the GPU must stay quiet, with no game running, before an
     /// automatic game mode ends. Only set by editing the file.
     pub game_quiet_secs: u64,
+    /// Programs the user said are no games, by file name.
+    pub not_games: Vec<String>,
     pub pause_on_battery: bool,
     pub away_after_mins: u64,
 }
@@ -40,6 +42,7 @@ impl Default for Settings {
             game_mode_by_tray: false,
             game_models: Vec::new(),
             game_quiet_secs: crate::policy::AUTO_GAME_QUIET.as_secs(),
+            not_games: Vec::new(),
             pause_on_battery: true,
             away_after_mins: DEFAULT_AWAY_MINS,
         }
@@ -74,8 +77,18 @@ impl Settings {
     /// tray never fails on the file.
     fn parse(text: &str) -> Self {
         let mut settings = Self::default();
+        // Notepad and PowerShell may save the file with a byte order mark.
+        let text = text.trim_start_matches('\u{feff}');
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             return settings;
+        };
+        let names = |key| -> Option<Vec<String>> {
+            let names = value.get(key)?.as_array()?.iter();
+            Some(
+                names
+                    .filter_map(|name| Some(name.as_str()?.to_string()))
+                    .collect(),
+            )
         };
         settings.pause = match value.get("pause").and_then(Value::as_str) {
             Some("indefinite") => Pause::Indefinite,
@@ -87,12 +100,8 @@ impl Settings {
             value.get("auto_game_mode").and_then(Value::as_bool) == Some(true);
         settings.game_mode_by_tray = settings.game_mode
             && value.get("game_mode_by_tray").and_then(Value::as_bool) == Some(true);
-        if let Some(models) = value.get("game_models").and_then(Value::as_array) {
-            settings.game_models = models
-                .iter()
-                .filter_map(|model| Some(model.as_str()?.to_string()))
-                .collect();
-        }
+        settings.game_models = names("game_models").unwrap_or_default();
+        settings.not_games = names("not_games").unwrap_or_default();
         if let Some(secs) = value.get("game_quiet_secs").and_then(Value::as_u64)
             && GAME_QUIET_SECS.contains(&secs)
         {
@@ -122,6 +131,7 @@ impl Settings {
             "game_mode_by_tray": self.game_mode_by_tray,
             "game_models": self.game_models,
             "game_quiet_secs": self.game_quiet_secs,
+            "not_games": self.not_games,
             "pause_on_battery": self.pause_on_battery,
             "away_after_mins": self.away_after_mins,
         });
@@ -166,6 +176,7 @@ mod tests {
             game_mode_by_tray: true,
             game_models: vec!["Qwen3-8B-Q4_K_M".into()],
             game_quiet_secs: 300,
+            not_games: vec!["obs64.exe".into()],
             pause_on_battery: false,
             away_after_mins: 30,
         };
@@ -177,6 +188,12 @@ mod tests {
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(Settings::parse("not json"), Settings::default());
         assert_eq!(Settings::parse("{}"), Settings::default());
+    }
+
+    #[test]
+    fn a_file_saved_with_a_byte_order_mark_is_read() {
+        let settings = Settings::parse("\u{feff}{\"pause\":\"indefinite\"}");
+        assert_eq!(settings.pause, Pause::Indefinite);
     }
 
     #[test]

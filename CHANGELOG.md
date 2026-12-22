@@ -8,6 +8,9 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 - A model that takes more than a minute to load is no longer loaded several times. The tray waits for the node to finish, and unloads models by instance, so two copies of one model can both be unloaded.
 - The menu says "Game mode: unloading models..." until they are gone, or that they are still loaded when the node refused, instead of "models unloaded" at once.
 - Game mode ended by hand no longer starts again by itself while the game runs, on one quiet GPU reading or because it had been started by hand.
+- **Not a game: program.exe**, under **Game mode when a game uses the GPU**, names the program the tray takes for a game. One click ends the game mode it started and leaves it out from then on (`not_games` in `settings.json`).
+- When the taskbar is not ready as Windows starts, the icon no longer stays greyed or missing: the tray draws it again until Windows takes it, and creates it again if that never works.
+- Settings saved by an editor that adds a byte order mark are read instead of being replaced by the defaults.
 
 ## 0.4.1 (2026-12-22)
 
