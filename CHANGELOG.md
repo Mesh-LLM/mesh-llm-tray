@@ -12,6 +12,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 - When the taskbar is not ready as Windows starts, the icon no longer stays greyed or missing: the tray draws it again until Windows takes it, and creates it again if that never works.
 - Settings saved by an editor that adds a byte order mark are read instead of being replaced by the defaults.
 - **Quit** no longer leaves the node paused, or without its models, for a reason only the tray could see end: it lifts a pause on battery or until you are away, and loads back the models of a game mode it started by itself. While the game still runs they stay unloaded, and the tray loads them back after the game, the next time it starts.
+- Windows restarted while an automatic game mode was on, or after **Quit** during a game, no longer makes the tray unload the models the node has just loaded, then load them back a minute later. It leaves them alone until it sees a game.
 - A pause the node refused to lift once is lifted on a later try, instead of staying until the node restarts.
 
 ## 0.4.1 (2026-12-22)
