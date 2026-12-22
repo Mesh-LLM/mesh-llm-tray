@@ -2,7 +2,7 @@
 
 Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https://semver.org/) and each one is a `vX.Y.Z` tag with a [GitHub release](https://github.com/Mesh-LLM/mesh-llm-tray/releases).
 
-## Unreleased
+## 0.4.2 (2026-12-22)
 
 - Unticking game mode while the node is still unloading a model loads that model back once it is gone. Before, the tray took it for already back, and it stayed unloaded.
 - A model that takes more than a minute to load is no longer loaded several times. The tray waits for the node to finish, and unloads models by instance, so two copies of one model can both be unloaded.
