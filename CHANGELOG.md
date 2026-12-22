@@ -2,7 +2,7 @@
 
 Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https://semver.org/) and each one is a `vX.Y.Z` tag with a [GitHub release](https://github.com/Mesh-LLM/mesh-llm-tray/releases).
 
-## Unreleased
+## 0.4.1 (2026-12-22)
 
 - **Start with Windows** is no longer ticked when Windows' own startup apps list (Settings or Task Manager) has switched the tray off, and ticking it switches it back on there. Before, it stayed ticked, and unticking and ticking it again did not bring the tray back.
 
