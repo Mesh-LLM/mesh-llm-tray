@@ -4,6 +4,8 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+- **Start with Windows** is no longer ticked when Windows' own startup apps list (Settings or Task Manager) has switched the tray off, and ticking it switches it back on there. Before, it stayed ticked, and unticking and ticking it again did not bring the tray back.
+
 ## 0.4.0 (2026-12-22)
 
 - **Game mode when a game uses the GPU** (off by default): game mode starts by itself when another program keeps the GPU busy, and ends a minute after the GPU is quiet again if the tray started it. A game installed by Steam, Epic, GOG, the Xbox app, EA, Ubisoft or Riot, or a program in exclusive full screen, starts it at once and keeps it on while the game runs, even quiet in a menu. `game_quiet_secs` in `settings.json` sets the quiet delay (60 s by default).
