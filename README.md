@@ -24,7 +24,7 @@ The pause items and game mode below come with the tray 0.3.0; 0.2.2 and earlier 
 - **Pause on battery** (on by default) pauses while the PC runs on battery and resumes when it is plugged in again.
 - **Quit** gives back what the tray would have given back later: it lifts a pause on battery or until you are away, and ends a game mode it started by itself, so the models load again. While the game still runs they stay unloaded: the tray loads them back after the game, the next time it starts. **Pause** and a game mode you turned on by hand stay as they are.
 
-A pause uses the node's local activity API (`PUT /api/runtime/activity/override`), which needs MeshLLM 0.81.0 or later and this in the node's `config.toml`:
+A pause uses the node's local activity API (`PUT /api/runtime/activity/override`), which needs MeshLLM 0.80.0 or later and this in the node's `config.toml`:
 
 ```toml
 [runtime.activity]

@@ -724,7 +724,7 @@ fn refresh(
         // A stopped node forgot what it was asked.
         shown.unloads.clear();
         shown.loads.clear();
-        Local::Unknown
+        Local::Stopped
     };
     View {
         state,
@@ -755,6 +755,9 @@ fn node_label(
 /// What the tray knows of the node's own models, for the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
+    /// No node runs.
+    Stopped,
+    /// The node does not say.
     Unknown,
     /// The node finishes its requests before it stops.
     Stopping,
@@ -1057,9 +1060,16 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
         (Some(Reason::GameMode), _) if local == Local::NotUnloaded => {
             "Game mode: models still loaded, see the log".into()
         }
+        (Some(Reason::GameMode), _) if local == Local::Unknown => {
+            "Game mode: the node does not answer, its models may still be loaded".into()
+        }
+        // Too busy to answer in time, or older than the activity API.
+        (Some(reason), None) if local != Local::Stopped && reason != Reason::GameMode => {
+            "Pause not confirmed: the node does not answer".into()
+        }
         (Some(reason), _) => reason.label().into(),
-        (None, Some(_)) if local == Local::LoadingBack => "Loading models back...".into(),
-        (None, Some(_)) if local == Local::NoModel => "Not sharing: no model loaded".into(),
+        (None, _) if local == Local::LoadingBack => "Loading models back...".into(),
+        (None, _) if local == Local::NoModel => "Not sharing: no model loaded".into(),
         (
             None,
             Some(Activity {
@@ -1068,7 +1078,8 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
             }),
         ) => "Sharing with the mesh".into(),
         (None, Some(_)) => "Not taking mesh work".into(),
-        (None, None) => "Not sharing".into(),
+        (None, None) if local == Local::Stopped => "Not sharing".into(),
+        (None, None) => "The node does not say whether it shares".into(),
     }
 }
 
@@ -1146,7 +1157,7 @@ mod tests {
             activity_label(None, Some(SHARING), loaded),
             "Sharing with the mesh"
         );
-        assert_eq!(activity_label(None, None, loaded), "Not sharing");
+        assert_eq!(activity_label(None, None, Local::Stopped), "Not sharing");
         assert_eq!(
             activity_label(Some(Reason::OnBattery), Some(PAUSED), loaded),
             "Paused on battery"
@@ -1184,6 +1195,26 @@ mod tests {
             activity_label(Some(Reason::GameMode), Some(SHARING), Local::NoModel),
             "Game mode: models unloaded"
         );
+    }
+
+    #[test]
+    fn the_menu_does_not_claim_what_a_running_node_did_not_say() {
+        for local in [Local::Loaded, Local::Unknown] {
+            let paused = activity_label(Some(Reason::Paused), None, local);
+            assert_eq!(paused, "Pause not confirmed: the node does not answer");
+            let shares = activity_label(None, None, local);
+            assert_eq!(shares, "The node does not say whether it shares");
+        }
+        let game = activity_label(Some(Reason::GameMode), None, Local::Unknown);
+        assert!(!game.contains("unloaded"), "{game}");
+        // What it did say still shows, and a stopped node shares nothing.
+        assert_eq!(
+            activity_label(Some(Reason::GameMode), None, Local::NoModel),
+            "Game mode: models unloaded"
+        );
+        let stopped = |hold| activity_label(hold, None, Local::Stopped);
+        assert_eq!(stopped(Some(Reason::Paused)), Reason::Paused.label());
+        assert_eq!(stopped(None), "Not sharing");
     }
 
     #[test]
