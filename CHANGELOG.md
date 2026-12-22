@@ -2,6 +2,13 @@
 
 Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https://semver.org/) and each one is a `vX.Y.Z` tag with a [GitHub release](https://github.com/Mesh-LLM/mesh-llm-tray/releases).
 
+## Unreleased
+
+- Unticking game mode while the node is still unloading a model loads that model back once it is gone. Before, the tray took it for already back, and it stayed unloaded.
+- A model that takes more than a minute to load is no longer loaded several times. The tray waits for the node to finish, and unloads models by instance, so two copies of one model can both be unloaded.
+- The menu says "Game mode: unloading models..." until they are gone, or that they are still loaded when the node refused, instead of "models unloaded" at once.
+- Game mode ended by hand no longer starts again by itself while the game runs, on one quiet GPU reading or because it had been started by hand.
+
 ## 0.4.1 (2026-12-22)
 
 - **Start with Windows** is no longer ticked when Windows' own startup apps list (Settings or Task Manager) has switched the tray off, and ticking it switches it back on there. Before, it stayed ticked, and unticking and ticking it again did not bring the tray back.

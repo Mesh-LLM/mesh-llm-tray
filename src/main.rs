@@ -17,8 +17,11 @@ mod settings;
 mod single_instance;
 
 use node::{Activity, NodeState};
-use policy::{AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason};
+use policy::{AskLoad, Asked, AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason};
 use settings::{AWAY_CHOICES, Settings};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
@@ -105,29 +108,52 @@ impl Items {
 struct Shown {
     /// The tray put the node's activity override on hold and must lift it.
     held: bool,
-    /// When game mode last asked the node to unload, so a slow unload is
-    /// not asked for again on every poll.
-    unloading_since: Option<Instant>,
-    /// When game mode last asked the node to load its models back, and how
-    /// many times it asked since they went missing.
-    loading_since: Option<Instant>,
-    load_attempts: u32,
+    /// The unloads game mode asked for, by what it asked to unload, until the
+    /// node no longer lists it.
+    unloads: HashMap<String, Request>,
+    /// The loads it asked for, by model, until the node lists it.
+    loads: HashMap<String, Request>,
     gpu: gpu::Monitor,
     /// Whether another program kept the GPU busy on the last readings, and
     /// since when.
     gpu_since: Option<(bool, Instant)>,
-    /// False after the user ended an automatic game mode by hand, until the
-    /// GPU goes quiet.
+    /// False after the user ended a game mode by hand, until the game is over.
     auto_armed: bool,
     /// When a game was last running for sure, so its exit can end game mode
     /// even when the GPU cannot be read.
     game_seen: Option<Instant>,
 }
 
-/// How long an unload may take before game mode asks again.
-const UNLOAD_RETRY: Duration = Duration::from_secs(30);
-/// How long a load may take before game mode asks again.
-const LOAD_RETRY: Duration = Duration::from_secs(60);
+/// A `mesh-llm load` or `unload` sent to the node.
+struct Request {
+    at: Instant,
+    tries: u32,
+    answered: Arc<AtomicBool>,
+}
+
+impl Request {
+    /// One just sent, after `previous` if it was sent before.
+    fn sent(previous: Option<&Request>, answered: Arc<AtomicBool>) -> Self {
+        Self {
+            at: Instant::now(),
+            tries: previous.map_or(0, |request| request.tries) + 1,
+            answered,
+        }
+    }
+}
+
+/// Where each request stands now.
+fn asked(requests: &HashMap<String, Request>) -> HashMap<String, Asked> {
+    let asked = |request: &Request| Asked {
+        ago: request.at.elapsed(),
+        tries: request.tries,
+        answered: request.answered.load(Ordering::Acquire),
+    };
+    requests
+        .iter()
+        .map(|(model, request)| (model.clone(), asked(request)))
+        .collect()
+}
 
 fn main() {
     // Released when the process ends: the event loop below never returns.
@@ -140,7 +166,7 @@ fn main() {
     // and every such event would wake the loop.
     event_loop.set_device_event_filter(DeviceEventFilter::Always);
     let proxy = event_loop.create_proxy();
-    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event| {
         let _ = proxy.send_event(UserEvent::Menu(event));
     })));
 
@@ -292,6 +318,16 @@ fn apply(click: Click, settings: &Settings) -> Settings {
     next
 }
 
+/// Whether automatic game mode may still start by itself after a click.
+fn armed(was_armed: bool, before: &Settings, after: &Settings) -> bool {
+    if before.game_mode && !after.game_mode {
+        // The game may still run, whoever started game mode.
+        return false;
+    }
+    // Ticking the option asks for it, whatever was ended before.
+    was_armed || (after.auto_game_mode && !before.auto_game_mode)
+}
+
 /// Update the icon, tooltip and menu.
 fn draw(
     tray: Option<&TrayIcon>,
@@ -327,9 +363,8 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
     let mut shown = Shown {
         // An override still set by an earlier run is the tray's to lift.
         held: true,
-        unloading_since: None,
-        loading_since: None,
-        load_attempts: 0,
+        unloads: HashMap::new(),
+        loads: HashMap::new(),
         gpu: gpu::Monitor::default(),
         gpu_since: None,
         auto_armed: true,
@@ -347,10 +382,7 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
             match order {
                 Order::Click(click) => {
                     let changed = apply(click, &settings);
-                    if settings.game_mode_by_tray && !changed.game_mode {
-                        // The user ended it while the game may still run.
-                        shown.auto_armed = false;
-                    }
+                    shown.auto_armed = armed(shown.auto_armed, &settings, &changed);
                     settings = changed;
                     save(&settings, to_loop);
                 }
@@ -423,6 +455,9 @@ fn refresh(
     let local = if running {
         game_mode(settings, shown)
     } else {
+        // A stopped node forgot what it was asked.
+        shown.unloads.clear();
+        shown.loads.clear();
         Local::Unknown
     };
     View {
@@ -438,6 +473,10 @@ fn refresh(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
     Unknown,
+    /// Game mode is on and models are still on their way out.
+    Unloading,
+    /// Game mode is on and the node did not unload a model.
+    NotUnloaded,
     /// Game mode is over and its models are not all back yet.
     LoadingBack,
     NoModel,
@@ -476,9 +515,6 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
             {
                 shown.gpu_since = Some((is_busy, now));
             }
-            if !is_busy {
-                shown.auto_armed = true;
-            }
             if program.is_none() {
                 program = busy.map(|busy| busy.program);
             }
@@ -491,13 +527,10 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
         }
         Err(()) => {
             shown.gpu_since = None;
-            if game_gone_for.is_some_and(|gone| gone >= settings.game_quiet()) {
-                shown.auto_armed = true;
-            }
             None
         }
     };
-    match policy::auto_game(AutoInputs {
+    let mut inputs = AutoInputs {
         enabled: settings.auto_game_mode,
         game_mode: settings.game_mode,
         started_by_tray: settings.game_mode_by_tray,
@@ -506,7 +539,12 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
         game_running: game.is_some(),
         game_gone_for,
         quiet_after: settings.game_quiet(),
-    }) {
+    };
+    if policy::game_over(&inputs) {
+        shown.auto_armed = true;
+        inputs.armed = true;
+    }
+    match policy::auto_game(inputs) {
         AutoStep::Stay => return,
         AutoStep::Start => {
             log(&format!(
@@ -537,44 +575,55 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
 /// Unload the node's models in game mode, load them back after it, and ask
 /// again until the node lists them.
 fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
-    let Some(loaded) = node::local_models() else {
+    // Read before the list, which has lost a model by the time the node says
+    // it unloaded it.
+    let unloads = asked(&shown.unloads);
+    let loads = asked(&shown.loads);
+    let Some(mut models) = node::local_models() else {
         return Local::Unknown;
     };
-    let mut plan = policy::game_plan(settings.game_mode, &loaded, &settings.game_models);
-    if plan.unload.is_empty() {
-        shown.unloading_since = None;
-    } else if shown
-        .unloading_since
-        .is_none_or(|since| since.elapsed() >= UNLOAD_RETRY)
-    {
-        for model in &plan.unload {
-            log(&format!("game mode: unloading {model}"));
-            run_logged("unload", model, node::unload(model));
-        }
-        shown.unloading_since = Some(Instant::now());
+    for model in &mut models {
+        model.leaving |= unloads
+            .get(&model.target)
+            .is_some_and(|asked| asked.pending());
     }
-    if plan.load.is_empty() {
-        shown.loading_since = None;
-        shown.load_attempts = 0;
-    } else if shown.load_attempts >= policy::LOAD_ATTEMPTS {
-        log(&format!(
-            "game mode over: {} still not loaded after {} tries, giving up",
-            plan.load.join(", "),
-            shown.load_attempts
-        ));
-        plan.remember.clear();
-        shown.loading_since = None;
-        shown.load_attempts = 0;
-    } else if shown
-        .loading_since
-        .is_none_or(|since| since.elapsed() >= LOAD_RETRY)
-    {
-        for model in &plan.load {
-            log(&format!("game mode over: loading {model}"));
-            run_logged("load", model, node::load(model));
+    // Forget what is settled. A request the node may still be carrying out
+    // stays, whatever was clicked since, so it is never sent twice.
+    let missing = policy::missing(&models, &settings.game_models);
+    shown.unloads.retain(|target, _| {
+        models.iter().any(|model| model.target == *target)
+            && (settings.game_mode || unloads[target].pending())
+    });
+    shown
+        .loads
+        .retain(|name, _| missing.contains(name) && (!settings.game_mode || loads[name].pending()));
+    let mut plan = policy::game_plan(settings.game_mode, &models, &settings.game_models);
+    for model in &plan.unload {
+        if policy::ask_unload(unloads.get(&model.target).copied()) {
+            log(&format!("game mode: unloading {}", model.name));
+            let answered = run_logged("unload", &model.name, node::unload(&model.target));
+            let request = Request::sent(shown.unloads.get(&model.target), answered);
+            shown.unloads.insert(model.target.clone(), request);
         }
-        shown.loading_since = Some(Instant::now());
-        shown.load_attempts += 1;
+    }
+    for name in &plan.load {
+        match policy::ask_load(loads.get(name).copied()) {
+            AskLoad::Wait => {}
+            AskLoad::Now => {
+                log(&format!("game mode over: loading {name}"));
+                let answered = run_logged("load", name, node::load(name));
+                let request = Request::sent(shown.loads.get(name), answered);
+                shown.loads.insert(name.clone(), request);
+            }
+            AskLoad::GiveUp => {
+                log(&format!(
+                    "game mode over: {name} still not loaded after {} tries, giving up",
+                    loads[name].tries
+                ));
+                shown.loads.remove(name);
+                plan.remember.retain(|model| model != name);
+            }
+        }
     }
     let loading_back = !plan.remember.is_empty() && !settings.game_mode;
     if plan.remember != settings.game_models {
@@ -585,38 +634,65 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
     }
     if loading_back {
         Local::LoadingBack
-    } else if loaded.is_empty() {
+    } else if models.is_empty() {
         Local::NoModel
+    } else if settings.game_mode {
+        let failed = |model: &policy::Model| {
+            unloads
+                .get(&model.target)
+                .is_some_and(|asked| asked.failed())
+        };
+        if models.iter().any(failed) {
+            Local::NotUnloaded
+        } else {
+            Local::Unloading
+        }
     } else {
         Local::Loaded
     }
 }
 
 /// Log how a `mesh-llm load` or `unload` ended, without blocking the worker.
-fn run_logged(verb: &'static str, model: &str, child: Option<std::process::Child>) {
+/// What it returns turns true once the node has answered.
+fn run_logged(
+    verb: &'static str,
+    model: &str,
+    child: Option<std::process::Child>,
+) -> Arc<AtomicBool> {
+    let answered = Arc::new(AtomicBool::new(child.is_none()));
     let Some(child) = child else {
         log(&format!("{verb} {model}: mesh-llm could not be started"));
-        return;
+        return answered;
     };
     let model = model.to_string();
-    std::thread::spawn(move || match child.wait_with_output() {
-        Ok(output) if output.status.success() => log(&format!("{verb} {model}: done")),
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let detail = if stderr.trim().is_empty() {
-                stdout
-            } else {
-                stderr
-            };
-            log(&format!(
-                "{verb} {model}: failed ({}): {}",
-                output.status,
-                detail.split_whitespace().collect::<Vec<_>>().join(" ")
-            ));
+    let (told, started) = (answered.clone(), Instant::now());
+    std::thread::spawn(move || {
+        let output = child.wait_with_output();
+        let success = output.as_ref().is_ok_and(|output| output.status.success());
+        told.store(
+            policy::answered(success, started.elapsed()),
+            Ordering::Release,
+        );
+        match output {
+            Ok(_) if success => log(&format!("{verb} {model}: done")),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let detail = if stderr.trim().is_empty() {
+                    stdout
+                } else {
+                    stderr
+                };
+                log(&format!(
+                    "{verb} {model}: failed ({}): {}",
+                    output.status,
+                    detail.split_whitespace().collect::<Vec<_>>().join(" ")
+                ));
+            }
+            Err(error) => log(&format!("{verb} {model}: {error}")),
         }
-        Err(error) => log(&format!("{verb} {model}: {error}")),
     });
+    answered
 }
 
 /// The second line of the menu: whether the node takes work from the mesh.
@@ -630,6 +706,12 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
             }),
         ) if reason != Reason::GameMode => {
             "Pause not applied: set [runtime.activity] enabled = true in the node config".into()
+        }
+        (Some(Reason::GameMode), _) if local == Local::Unloading => {
+            "Game mode: unloading models...".into()
+        }
+        (Some(Reason::GameMode), _) if local == Local::NotUnloaded => {
+            "Game mode: models still loaded, see the log".into()
         }
         (Some(reason), _) => reason.label().into(),
         (None, Some(_)) if local == Local::LoadingBack => "Loading models back...".into(),
@@ -749,10 +831,23 @@ mod tests {
         assert!(label.contains("[runtime.activity]"), "{label}");
         // Game mode unloads the models whatever the config says.
         assert_eq!(
-            activity_label(Some(Reason::GameMode), Some(SHARING), Local::Loaded),
+            activity_label(Some(Reason::GameMode), Some(SHARING), Local::NoModel),
             "Game mode: models unloaded"
         );
     }
+
+    #[test]
+    fn game_mode_does_not_claim_the_models_are_unloaded_before_they_are() {
+        assert_eq!(
+            activity_label(Some(Reason::GameMode), Some(PAUSED), Local::Unloading),
+            "Game mode: unloading models..."
+        );
+        assert_eq!(
+            activity_label(Some(Reason::GameMode), Some(PAUSED), Local::NotUnloaded),
+            "Game mode: models still loaded, see the log"
+        );
+    }
+
     #[test]
     fn a_click_toggles_from_the_settings_the_worker_holds() {
         let start = Settings::default();
@@ -777,5 +872,27 @@ mod tests {
         };
         let ended = apply(Click::GameMode, &by_tray);
         assert!(!ended.game_mode && !ended.game_mode_by_tray);
+    }
+
+    #[test]
+    fn a_game_mode_ended_by_hand_does_not_start_again_by_itself() {
+        let auto = Settings {
+            auto_game_mode: true,
+            ..Settings::default()
+        };
+        let on = apply(Click::GameMode, &auto);
+        assert!(armed(true, &auto, &on));
+        // Started by hand or by the tray, the game may still run.
+        assert!(!armed(true, &on, &apply(Click::GameMode, &on)));
+        let by_tray = Settings {
+            game_mode_by_tray: true,
+            ..on
+        };
+        assert!(!armed(true, &by_tray, &apply(Click::GameMode, &by_tray)));
+        // Another click changes nothing, ticking the option again does.
+        assert!(!armed(false, &auto, &apply(Click::OnBattery, &auto)));
+        let off = apply(Click::AutoGame, &auto);
+        assert!(!armed(false, &auto, &off));
+        assert!(armed(false, &off, &auto));
     }
 }

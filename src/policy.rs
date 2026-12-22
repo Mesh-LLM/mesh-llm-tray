@@ -76,10 +76,22 @@ pub fn decide(inputs: Inputs) -> Decision {
     }
 }
 
+/// A model the node lists as its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model {
+    /// The name `mesh-llm load` takes.
+    pub name: String,
+    /// What `mesh-llm unload` takes: this very instance when the node names
+    /// it, since a name two instances share is refused.
+    pub target: String,
+    /// On its way out: still listed, but as good as gone.
+    pub leaving: bool,
+}
+
 /// What game mode asks of the node's local models on one poll.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GamePlan {
-    pub unload: Vec<String>,
+    pub unload: Vec<Model>,
     pub load: Vec<String>,
     /// The models still to see loaded again once game mode ends.
     pub remember: Vec<String>,
@@ -88,35 +100,52 @@ pub struct GamePlan {
 /// In game mode, unload whatever is loaded, including models the node
 /// loads again after a restart, and remember them all. Out of it, load back
 /// the remembered models, and forget each one only once the node lists it
-/// again, so a load that fails or is slow gets asked for again.
-pub fn game_plan(game_mode: bool, loaded: &[String], remembered: &[String]) -> GamePlan {
+/// again, so a load that fails or is slow gets asked for again. A model still
+/// leaving is neither back nor ready to be loaded: it has to be gone first.
+pub fn game_plan(game_mode: bool, models: &[Model], remembered: &[String]) -> GamePlan {
+    let missing = missing(models, remembered);
     if game_mode {
         let mut remember = remembered.to_vec();
-        for model in loaded {
-            if !remember.contains(model) {
-                remember.push(model.clone());
+        // One that came back under another name is kept under that one only.
+        remember.retain(|name| {
+            missing.contains(name) || models.iter().any(|model| model.name == *name)
+        });
+        for model in models {
+            if !remember.contains(&model.name) {
+                remember.push(model.name.clone());
             }
         }
         GamePlan {
-            unload: loaded.to_vec(),
+            unload: models
+                .iter()
+                .filter(|model| !model.leaving)
+                .cloned()
+                .collect(),
             load: Vec::new(),
             remember,
         }
     } else {
-        let missing = missing(loaded, remembered);
+        let mut load = missing.clone();
+        load.retain(|name| !models.iter().any(|model| same_model(&model.name, name)));
         GamePlan {
             unload: Vec::new(),
-            load: missing.clone(),
+            load,
             remember: missing,
         }
     }
 }
 
-/// The remembered models the node does not list yet. A model loaded from a
-/// file comes back under another `local-gguf/sha256-...` name, so such a
-/// loaded model that matches nothing remembered stands for one missing
-/// `local-gguf/` model: when there are at least as many, those are back.
-fn missing(loaded: &[String], remembered: &[String]) -> Vec<String> {
+/// The remembered models the node does not list, those on their way out
+/// included. A model loaded from a file comes back under another
+/// `local-gguf/sha256-...` name, so such a loaded model that matches nothing
+/// remembered stands for one missing `local-gguf/` model: when there are at
+/// least as many, those are back.
+pub fn missing(models: &[Model], remembered: &[String]) -> Vec<String> {
+    let loaded: Vec<&str> = models
+        .iter()
+        .filter(|model| !model.leaving)
+        .map(|model| model.name.as_str())
+        .collect();
     let is_gguf = |name: &str| name.to_ascii_lowercase().starts_with("local-gguf/");
     let missing: Vec<String> = remembered
         .iter()
@@ -159,9 +188,71 @@ fn same_model(a: &str, b: &str) -> bool {
     short.starts_with("sha256-") && short.len() >= 15 && long.starts_with(short.as_str())
 }
 
+/// How long after an unload the node refused before game mode asks again.
+const UNLOAD_RETRY: Duration = Duration::from_secs(30);
+/// The same for a load.
+const LOAD_RETRY: Duration = Duration::from_secs(60);
 /// After this many loads that did not bring a model back, game mode stops
 /// asking and the menu says no model is loaded.
-pub const LOAD_ATTEMPTS: u32 = 5;
+const LOAD_ATTEMPTS: u32 = 5;
+/// `mesh-llm load` and `unload` stop waiting for the node after 30 seconds. A
+/// command that failed near that says nothing about the node, which keeps the
+/// request and carries it out when its turn comes.
+const GAVE_UP_WAITING: Duration = Duration::from_secs(25);
+/// How long the node gets to finish such a request before it counts as lost.
+const NODE_PATIENCE: Duration = Duration::from_secs(600);
+
+/// Whether a command that ended brings the node's own answer.
+pub fn answered(success: bool, took: Duration) -> bool {
+    success || took < GAVE_UP_WAITING
+}
+
+/// A load or an unload sent to the node.
+#[derive(Clone, Copy, Debug)]
+pub struct Asked {
+    /// Since the last time it was sent.
+    pub ago: Duration,
+    pub tries: u32,
+    /// The node said how it went, see [`answered`].
+    pub answered: bool,
+}
+
+impl Asked {
+    /// The node may still be working on it.
+    pub fn pending(self) -> bool {
+        !self.answered && self.ago < NODE_PATIENCE
+    }
+
+    /// For a model still listed: unloading it did not work, now or before.
+    pub fn failed(self) -> bool {
+        self.answered || self.tries > 1
+    }
+
+    /// It did not bring what was asked, and may be sent again: never while
+    /// pending, or the node would do the same work twice.
+    fn due(self, retry: Duration) -> bool {
+        !self.pending() && self.ago >= retry
+    }
+}
+
+pub fn ask_unload(asked: Option<Asked>) -> bool {
+    asked.is_none_or(|asked| asked.due(UNLOAD_RETRY))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskLoad {
+    Now,
+    Wait,
+    GiveUp,
+}
+
+pub fn ask_load(asked: Option<Asked>) -> AskLoad {
+    match asked {
+        Some(asked) if !asked.due(LOAD_RETRY) => AskLoad::Wait,
+        Some(asked) if asked.tries >= LOAD_ATTEMPTS => AskLoad::GiveUp,
+        _ => AskLoad::Now,
+    }
+}
 
 /// How long another program must keep the GPU busy before automatic game
 /// mode starts: two polls, so a loading screen or a short benchmark spike in
@@ -180,8 +271,8 @@ pub struct AutoInputs {
     pub game_mode: bool,
     /// Game mode is on because the tray started it, not the user.
     pub started_by_tray: bool,
-    /// False after the user ended an automatic game mode by hand, until the
-    /// GPU goes quiet, so the game still running does not start it again.
+    /// False after the user ended a game mode by hand, until the game is
+    /// over, so the game still running does not start it again.
     pub armed: bool,
     /// The GPU reading: how long another program has kept it busy, or how
     /// long it has been quiet. `None` when it could not be read.
@@ -212,6 +303,21 @@ pub enum AutoStep {
     End,
 }
 
+/// Whether the game is over: none runs, and the GPU has been quiet for long
+/// enough that this is no loading screen or menu. When the GPU cannot be read,
+/// only a game that was running for sure can be seen to end.
+pub fn game_over(inputs: &AutoInputs) -> bool {
+    if inputs.game_running {
+        return false;
+    }
+    let quiet = match inputs.gpu {
+        Some(Gpu::QuietFor(quiet)) => Some(quiet),
+        Some(Gpu::BusyFor(_)) => None,
+        None => inputs.game_gone_for,
+    };
+    quiet.is_some_and(|quiet| quiet >= inputs.quiet_after)
+}
+
 /// Start game mode once a game has held the GPU for a while, and end it once
 /// the GPU has been quiet for a while, only when the tray started it. A game
 /// mode the user turned on by hand is theirs to end.
@@ -223,18 +329,10 @@ pub fn auto_game(inputs: AutoInputs) -> AutoStep {
         if !inputs.enabled {
             return AutoStep::End;
         }
-        if inputs.game_running {
-            return AutoStep::Stay;
-        }
-        return match inputs.gpu {
-            Some(Gpu::QuietFor(quiet)) if quiet >= inputs.quiet_after => AutoStep::End,
-            None if inputs
-                .game_gone_for
-                .is_some_and(|gone| gone >= inputs.quiet_after) =>
-            {
-                AutoStep::End
-            }
-            _ => AutoStep::Stay,
+        return if game_over(&inputs) {
+            AutoStep::End
+        } else {
+            AutoStep::Stay
         };
     }
     if !inputs.enabled || !inputs.armed {
@@ -338,24 +436,33 @@ mod tests {
         list.iter().map(|name| name.to_string()).collect()
     }
 
+    fn listed(list: &[&str]) -> Vec<Model> {
+        let model = |name: &&str| Model {
+            name: name.to_string(),
+            target: name.to_string(),
+            leaving: false,
+        };
+        list.iter().map(model).collect()
+    }
+
     #[test]
     fn game_mode_unloads_and_remembers_what_is_loaded() {
-        let plan = game_plan(true, &names(&["a", "b"]), &[]);
-        assert_eq!(plan.unload, names(&["a", "b"]));
+        let plan = game_plan(true, &listed(&["a", "b"]), &[]);
+        assert_eq!(plan.unload, listed(&["a", "b"]));
         assert_eq!(plan.remember, names(&["a", "b"]));
         assert!(plan.load.is_empty());
     }
 
     #[test]
     fn a_model_reloaded_during_game_mode_is_unloaded_again_and_kept_once() {
-        let plan = game_plan(true, &names(&["a"]), &names(&["a", "b"]));
-        assert_eq!(plan.unload, names(&["a"]));
+        let plan = game_plan(true, &listed(&["a"]), &names(&["a", "b"]));
+        assert_eq!(plan.unload, listed(&["a"]));
         assert_eq!(plan.remember, names(&["a", "b"]));
     }
 
     #[test]
     fn leaving_game_mode_loads_back_only_what_is_missing() {
-        let plan = game_plan(false, &names(&["b"]), &names(&["a", "b"]));
+        let plan = game_plan(false, &listed(&["b"]), &names(&["a", "b"]));
         assert_eq!(plan.load, names(&["a"]));
         assert!(plan.unload.is_empty());
         // Kept until the node lists it again.
@@ -374,7 +481,7 @@ mod tests {
 
     #[test]
     fn a_model_back_in_the_runtime_is_forgotten() {
-        let plan = game_plan(false, &names(&["a", "b"]), &names(&["a", "b"]));
+        let plan = game_plan(false, &listed(&["a", "b"]), &names(&["a", "b"]));
         assert_eq!(plan, GamePlan::default());
     }
 
@@ -384,7 +491,7 @@ mod tests {
         // back under a short one that is not even a prefix of it.
         let plan = game_plan(
             false,
-            &names(&["local-gguf/sha256-8465627f3328b215"]),
+            &listed(&["local-gguf/sha256-8465627f3328b215"]),
             &names(&[
                 "local-gguf/sha256-9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
             ]),
@@ -396,7 +503,7 @@ mod tests {
     fn another_loaded_model_does_not_hide_a_failed_load() {
         let plan = game_plan(
             false,
-            &names(&["local-gguf/sha256-8465627f3328b215"]),
+            &listed(&["local-gguf/sha256-8465627f3328b215"]),
             &names(&["Qwen3-8B-Q4_K_M"]),
         );
         assert_eq!(plan.load, names(&["Qwen3-8B-Q4_K_M"]));
@@ -418,15 +525,91 @@ mod tests {
     fn one_unknown_gguf_model_does_not_stand_for_two_missing_ones() {
         let plan = game_plan(
             false,
-            &names(&["local-gguf/sha256-1111111111111111"]),
+            &listed(&["local-gguf/sha256-1111111111111111"]),
             &names(&["local-gguf/sha256-aaaa", "local-gguf/sha256-bbbb"]),
         );
         assert_eq!(plan.load.len(), 2);
     }
 
     #[test]
+    fn a_model_still_leaving_when_game_mode_ends_is_loaded_back_once_gone() {
+        // Unticked a second after ticking: the node still lists the model it
+        // is unloading.
+        let mut models = listed(&["a"]);
+        models[0].leaving = true;
+        let plan = game_plan(false, &models, &names(&["a"]));
+        assert_eq!(plan.remember, names(&["a"]));
+        assert!(plan.load.is_empty(), "loaded before it is gone");
+        let plan = game_plan(false, &[], &plan.remember);
+        assert_eq!(plan.load, names(&["a"]));
+        // Ticked again meanwhile: it is not unloaded twice.
+        let plan = game_plan(true, &models, &names(&["a"]));
+        assert!(plan.unload.is_empty());
+        assert_eq!(plan.remember, names(&["a"]));
+    }
+
+    #[test]
+    fn a_gguf_model_back_during_game_mode_is_remembered_once() {
+        let plan = game_plan(
+            true,
+            &listed(&["local-gguf/sha256-8465627f3328b215"]),
+            &names(&["local-gguf/sha256-9465e63a22add535", "b"]),
+        );
+        assert_eq!(
+            plan.remember,
+            names(&["b", "local-gguf/sha256-8465627f3328b215"])
+        );
+    }
+
+    fn asked(secs: u64, tries: u32, answered: bool) -> Option<Asked> {
+        Some(Asked {
+            ago: Duration::from_secs(secs),
+            tries,
+            answered,
+        })
+    }
+
+    #[test]
+    fn a_slow_load_is_not_asked_for_twice() {
+        assert_eq!(ask_load(None), AskLoad::Now);
+        // `mesh-llm load` gave up waiting after 30 seconds; the node is still
+        // loading, and a second request would load the model a second time.
+        let gave_up = answered(false, Duration::from_secs(30));
+        assert_eq!(ask_load(asked(150, 1, gave_up)), AskLoad::Wait);
+        // Lost for good, after a while.
+        assert_eq!(ask_load(asked(600, 1, gave_up)), AskLoad::Now);
+    }
+
+    #[test]
+    fn a_load_the_node_refused_is_asked_for_again_five_times() {
+        let refused = answered(false, Duration::from_secs(2));
+        assert_eq!(ask_load(asked(59, 1, refused)), AskLoad::Wait);
+        assert_eq!(ask_load(asked(60, 4, refused)), AskLoad::Now);
+        // The fifth gets as long as the others before game mode gives up.
+        assert_eq!(ask_load(asked(3, 5, refused)), AskLoad::Wait);
+        assert_eq!(ask_load(asked(60, 5, refused)), AskLoad::GiveUp);
+    }
+
+    #[test]
+    fn an_unload_is_asked_for_again_only_once_the_node_refused_it() {
+        assert!(ask_unload(None));
+        assert!(!ask_unload(asked(40, 1, false)));
+        assert!(!ask_unload(asked(29, 1, true)));
+        assert!(ask_unload(asked(30, 1, true)));
+    }
+
+    #[test]
+    fn a_model_still_listed_after_the_answer_was_not_unloaded() {
+        let failed = |asked: Option<Asked>| asked.unwrap().failed();
+        assert!(!failed(asked(10, 1, false)));
+        assert!(failed(asked(10, 1, true)));
+        // Asking again does not make it look like a first try.
+        assert!(failed(asked(0, 2, false)));
+    }
+
+    #[test]
     fn outside_game_mode_with_nothing_remembered_nothing_happens() {
-        assert_eq!(game_plan(false, &names(&["a"]), &[]), GamePlan::default());
+        assert_eq!(game_plan(false, &listed(&["a"]), &[]), GamePlan::default());
     }
 }
 
@@ -513,6 +696,21 @@ mod auto_game_tests {
         // A busy GPU still wins: another game may be running.
         i.gpu = Some(Gpu::BusyFor(SEC));
         assert_eq!(auto_game(i), AutoStep::Stay);
+    }
+
+    #[test]
+    fn one_quiet_reading_does_not_make_the_game_over() {
+        // A loading screen: automatic game mode must not start again behind
+        // the user who just ended it.
+        let mut i = AutoInputs {
+            armed: false,
+            ..off()
+        };
+        assert!(!game_over(&i));
+        i.gpu = Some(Gpu::QuietFor(AUTO_GAME_QUIET));
+        assert!(game_over(&i));
+        i.game_running = true;
+        assert!(!game_over(&i));
     }
 
     #[test]
