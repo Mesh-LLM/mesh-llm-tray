@@ -12,6 +12,9 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "MeshLLM tray";
 const INSTALL_DIR: &str = r"Programs\MeshLLM Tray";
 const EXE_NAME: &str = "mesh-llm-tray.exe";
+/// Beside the copy: the version it was made from, and its size.
+const VERSION_FILE: &str = "version.txt";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -90,8 +93,43 @@ pub fn stable_exe() -> Option<PathBuf> {
     Some(Path::new(&local).join(INSTALL_DIR).join(EXE_NAME))
 }
 
+/// When Windows starts an older copy, replace it with this executable, so
+/// running a new version once is enough to update. `None` when there is
+/// nothing to do, else whether the copy was replaced.
+pub fn update_copy() -> Option<bool> {
+    let target = stable_exe().filter(|_| is_enabled())?;
+    let current = std::env::current_exe().ok()?;
+    if same_file(&current, &target) || !is_older(&target) {
+        return None;
+    }
+    Some(install_copy(&target))
+}
+
+/// Whether the copy at `target` is missing or older than this version. One
+/// without a matching version file was made by 0.3.0 or earlier.
+fn is_older(target: &Path) -> bool {
+    let Ok(size) = std::fs::metadata(target).map(|meta| meta.len()) else {
+        return true;
+    };
+    let note = std::fs::read_to_string(target.with_file_name(VERSION_FILE)).unwrap_or_default();
+    match note.split_once(' ') {
+        Some((version, noted)) if noted.trim() == size.to_string() => {
+            parts(version) < parts(VERSION)
+        }
+        _ => true,
+    }
+}
+
+/// `1.2.3` as numbers, so 0.10.0 sorts after 0.9.0.
+fn parts(version: &str) -> Vec<u64> {
+    version
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
 /// Put this executable at `target`, unless it is already running from there.
-/// A copy that is running (and so locked) is kept as it is.
+/// A copy that is running (and so locked) will do if it is not older.
 fn install_copy(target: &Path) -> bool {
     let Ok(current) = std::env::current_exe() else {
         return false;
@@ -105,7 +143,24 @@ fn install_copy(target: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    std::fs::copy(&current, target).is_ok() || target.is_file()
+    // Copied beside it first, so a copy cut short never replaces a good one.
+    let fresh = target.with_extension("exe.new");
+    match std::fs::copy(&current, &fresh).and_then(|size| {
+        std::fs::rename(&fresh, target)?;
+        Ok(size)
+    }) {
+        Ok(size) => {
+            let _ = std::fs::write(
+                target.with_file_name(VERSION_FILE),
+                format!("{VERSION} {size}"),
+            );
+            true
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&fresh);
+            !is_older(target)
+        }
+    }
 }
 
 /// Windows paths compare without regard to case, and `current_exe` may come
@@ -193,6 +248,54 @@ mod tests {
         );
         // Running from the copy itself installs nothing more.
         assert!(same_file(&target, &target));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn only_a_copy_from_an_older_version_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("mesh-llm-tray-old-{}", std::process::id()));
+        let target = dir.join(EXE_NAME);
+        let note = dir.join(VERSION_FILE);
+        assert!(is_older(&target), "no copy yet");
+        assert!(install_copy(&target));
+        assert!(!is_older(&target), "just installed");
+        let size = std::fs::metadata(&target).unwrap().len();
+        std::fs::write(&note, format!("0.0.1 {size}")).unwrap();
+        assert!(is_older(&target));
+        std::fs::write(&note, format!("999.0.0 {size}")).unwrap();
+        assert!(!is_older(&target), "a newer copy stays");
+        // An older tray that copied itself over leaves the note of the last one.
+        std::fs::write(&target, "another build").unwrap();
+        assert!(is_older(&target));
+        std::fs::remove_file(&note).unwrap();
+        assert!(is_older(&target), "0.3.0 wrote no note");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(parts("0.9.0") < parts("0.10.0"));
+        assert!(parts("0.3.0") < parts("0.4.0"));
+        assert!(parts("0.4.0") >= parts("0.4.0"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_older_copy_is_not_reported_as_installed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("mesh-llm-tray-lock-{}", std::process::id()));
+        let target = dir.join(EXE_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&target, "old").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ: no replacing, like a running exe
+            .open(&target)
+            .unwrap();
+        assert!(!install_copy(&target));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!dir.join("mesh-llm-tray.exe.new").exists());
+        drop(lock);
+        assert!(install_copy(&target));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

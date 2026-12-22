@@ -19,16 +19,54 @@ mod single_instance;
 use node::{Activity, NodeState};
 use policy::{AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason};
 use settings::{AWAY_CHOICES, Settings};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
-use tao::event_loop::{ControlFlow, DeviceEventFilter, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, DeviceEventFilter, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 const POLL: Duration = Duration::from_secs(3);
 
+/// How long Quit waits for the worker to save the last clicks.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+
+/// What reaches the event loop, which only draws: anything that may wait for
+/// the node or for another program runs in the worker, so the menu always
+/// answers.
 enum UserEvent {
     Menu(MenuEvent),
+    Ticks(Settings),
+    Autostart(bool),
+    View(View),
+}
+
+/// What the event loop asks of the worker.
+enum Order {
+    Click(Click),
+    Autostart(bool),
+    /// Look at the node now rather than at the next poll.
+    Refresh,
+    Quit,
+}
+
+/// A click on an item that changes the settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Click {
+    GameMode,
+    AutoGame,
+    Pause(Pause),
+    OnBattery,
+    AwayAfter(u64),
+}
+
+/// What the icon and the menu say about the node.
+struct View {
+    state: NodeState,
+    label: &'static str,
+    activity: String,
+    can_start: bool,
+    can_stop: bool,
 }
 
 struct Items {
@@ -63,10 +101,8 @@ impl Items {
     }
 }
 
-/// What the loop keeps between polls.
+/// What the worker keeps between polls.
 struct Shown {
-    state: Option<NodeState>,
-    tooltip: String,
     /// The tray put the node's activity override on hold and must lift it.
     held: bool,
     /// When game mode last asked the node to unload, so a slow unload is
@@ -108,7 +144,7 @@ fn main() {
         let _ = proxy.send_event(UserEvent::Menu(event));
     })));
 
-    let mut settings = Settings::load();
+    let settings = Settings::load();
     let away_choices: Vec<(u64, CheckMenuItem)> = AWAY_CHOICES
         .iter()
         .map(|mins| {
@@ -137,29 +173,25 @@ fn main() {
     }
     items.show(&settings);
     let mut tray: Option<TrayIcon> = None;
-    let mut shown = Shown {
-        state: None,
-        tooltip: String::new(),
-        // An override still set by an earlier run is the tray's to lift.
-        held: true,
-        unloading_since: None,
-        loading_since: None,
-        load_attempts: 0,
-        gpu: gpu::Monitor::default(),
-        gpu_since: None,
-        auto_armed: true,
-        game_seen: None,
-    };
-    // A fixed deadline: events that wake the loop in between must not push
-    // the next probe back, or a busy desktop would never refresh the icon.
-    let mut next_poll = Instant::now() + POLL;
+    let mut drawn: Option<(NodeState, String)> = None;
+
+    let (orders, inbox) = mpsc::channel();
+    // Never sent on: it closes when the worker is done.
+    let (working, worker_done) = mpsc::channel::<()>();
+    let to_loop = event_loop.create_proxy();
+    let worker_settings = settings.clone();
+    std::thread::spawn(move || {
+        let _working = working;
+        let run = || work(&inbox, worker_settings, &to_loop);
+        // An icon nobody updates would lie about the node.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+            log("the worker stopped unexpectedly: quitting");
+            std::process::exit(1);
+        }
+    });
 
     event_loop.run(move |event, _, control_flow| {
-        if Instant::now() >= next_poll {
-            refresh(tray.as_ref(), &items, &mut settings, &mut shown);
-            next_poll = Instant::now() + POLL;
-        }
-        *control_flow = ControlFlow::WaitUntil(next_poll);
+        *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
                 let menu = Menu::new();
@@ -189,7 +221,6 @@ fn main() {
                     .inspect_err(|error| log(&format!("tray icon not created: {error}")))
                     .ok();
                 log(&format!("tray icon created: {}", tray.is_some()));
-                refresh(tray.as_ref(), &items, &mut settings, &mut shown);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id == items.open.id() {
@@ -199,88 +230,170 @@ fn main() {
                 } else if event.id == items.stop.id() {
                     node::stop();
                 } else if event.id == items.autostart.id() {
-                    // The menu already flipped the check; keep it only if the
-                    // registry agrees.
-                    let wanted = items.autostart.is_checked();
-                    if !autostart::set(wanted) {
-                        log(&format!("start with Windows: could not set {wanted}"));
-                    }
-                    items.autostart.set_checked(autostart::is_enabled());
+                    // The menu already flipped the check.
+                    let _ = orders.send(Order::Autostart(items.autostart.is_checked()));
                 } else if event.id == items.quit.id() {
                     tray.take();
+                    let _ = orders.send(Order::Quit);
+                    let _ = worker_done.recv_timeout(QUIT_WAIT);
                     *control_flow = ControlFlow::Exit;
                     return;
-                } else if let Some(changed) = pick(&event, &items, &settings) {
-                    if settings.game_mode_by_tray && !changed.game_mode {
-                        // The user ended it while the game may still run.
-                        shown.auto_armed = false;
-                    }
-                    settings = changed;
-                    if !settings.save() {
-                        log("settings: could not save");
-                    }
-                    items.show(&settings);
+                } else if let Some(click) = click(&event, &items) {
+                    let _ = orders.send(Order::Click(click));
                 }
-                refresh(tray.as_ref(), &items, &mut settings, &mut shown);
+                let _ = orders.send(Order::Refresh);
+            }
+            Event::UserEvent(UserEvent::Ticks(settings)) => items.show(&settings),
+            Event::UserEvent(UserEvent::Autostart(on)) => items.autostart.set_checked(on),
+            Event::UserEvent(UserEvent::View(view)) => {
+                draw(tray.as_ref(), &items, &view, &mut drawn);
             }
             _ => {}
         }
     });
 }
 
-/// The settings after a click on one of the pause items, if it was one.
-fn pick(event: &MenuEvent, items: &Items, settings: &Settings) -> Option<Settings> {
-    let mut next = settings.clone();
-    let toggle = |pause| {
-        if settings.pause == pause {
-            Pause::Off
-        } else {
-            pause
-        }
-    };
+/// The settings item a click was on, if it was one.
+fn click(event: &MenuEvent, items: &Items) -> Option<Click> {
     if event.id == items.game_mode.id() {
-        next.game_mode = !settings.game_mode;
-        // Whichever way, game mode is now the user's.
-        next.game_mode_by_tray = false;
+        Some(Click::GameMode)
     } else if event.id == items.auto_game.id() {
-        next.auto_game_mode = !settings.auto_game_mode;
+        Some(Click::AutoGame)
     } else if event.id == items.pause.id() {
-        next.pause = toggle(Pause::Indefinite);
+        Some(Click::Pause(Pause::Indefinite))
     } else if event.id == items.until_away.id() {
-        next.pause = toggle(Pause::UntilAway);
+        Some(Click::Pause(Pause::UntilAway))
     } else if event.id == items.on_battery.id() {
-        next.pause_on_battery = !settings.pause_on_battery;
-    } else if let Some((mins, _)) = items
-        .away_choices
-        .iter()
-        .find(|(_, item)| event.id == *item.id())
-    {
-        next.away_after_mins = *mins;
+        Some(Click::OnBattery)
     } else {
-        return None;
+        items
+            .away_choices
+            .iter()
+            .find(|(_, item)| event.id == *item.id())
+            .map(|(mins, _)| Click::AwayAfter(*mins))
     }
-    Some(next)
 }
 
-/// Probe the node, apply the pause the settings ask for, and update the
-/// icon, tooltip and menu.
-fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, shown: &mut Shown) {
+/// The settings after a click.
+fn apply(click: Click, settings: &Settings) -> Settings {
+    let mut next = settings.clone();
+    match click {
+        Click::GameMode => {
+            next.game_mode = !settings.game_mode;
+            // Whichever way, game mode is now the user's.
+            next.game_mode_by_tray = false;
+        }
+        Click::AutoGame => next.auto_game_mode = !settings.auto_game_mode,
+        Click::Pause(pause) if settings.pause == pause => next.pause = Pause::Off,
+        Click::Pause(pause) => next.pause = pause,
+        Click::OnBattery => next.pause_on_battery = !settings.pause_on_battery,
+        Click::AwayAfter(mins) => next.away_after_mins = mins,
+    }
+    next
+}
+
+/// Update the icon, tooltip and menu.
+fn draw(
+    tray: Option<&TrayIcon>,
+    items: &Items,
+    view: &View,
+    drawn: &mut Option<(NodeState, String)>,
+) {
+    items.open.set_enabled(view.state == NodeState::Running);
+    items.start.set_enabled(view.can_start);
+    items.stop.set_enabled(view.can_stop);
+    items.status.set_text(view.label);
+    items.activity.set_text(&view.activity);
+    let tooltip = format!("{}\n{}", view.label, view.activity);
+    if let Some(tray) = tray {
+        if drawn.as_ref().is_none_or(|(state, _)| *state != view.state) {
+            let _ = tray.set_icon(Some(icon::for_state(view.state)));
+        }
+        if drawn.as_ref().is_none_or(|(_, text)| *text != tooltip) {
+            let _ = tray.set_tooltip(Some(&tooltip));
+        }
+    }
+    *drawn = Some((view.state, tooltip));
+}
+
+/// The worker: owns the settings, polls the node, and carries out the clicks
+/// in the order they came.
+fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopProxy<UserEvent>) {
+    match autostart::update_copy() {
+        Some(true) => log("start with Windows: the copy is now this version"),
+        Some(false) => log("start with Windows: could not replace the older copy"),
+        None => {}
+    }
+    let mut shown = Shown {
+        // An override still set by an earlier run is the tray's to lift.
+        held: true,
+        unloading_since: None,
+        loading_since: None,
+        load_attempts: 0,
+        gpu: gpu::Monitor::default(),
+        gpu_since: None,
+        auto_armed: true,
+        game_seen: None,
+    };
+    loop {
+        let view = refresh(to_loop, &mut settings, &mut shown);
+        let _ = to_loop.send_event(UserEvent::View(view));
+        let first = match orders.recv_timeout(POLL) {
+            Ok(order) => order,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        for order in std::iter::once(first).chain(orders.try_iter()) {
+            match order {
+                Order::Click(click) => {
+                    let changed = apply(click, &settings);
+                    if settings.game_mode_by_tray && !changed.game_mode {
+                        // The user ended it while the game may still run.
+                        shown.auto_armed = false;
+                    }
+                    settings = changed;
+                    save(&settings, to_loop);
+                }
+                Order::Autostart(wanted) => {
+                    if !autostart::set(wanted) {
+                        log(&format!("start with Windows: could not set {wanted}"));
+                    }
+                    // Keep the tick only if the registry agrees.
+                    let _ = to_loop.send_event(UserEvent::Autostart(autostart::is_enabled()));
+                }
+                Order::Refresh => {}
+                Order::Quit => return,
+            }
+        }
+    }
+}
+
+/// Save the settings and make the ticks match them.
+fn save(settings: &Settings, to_loop: &EventLoopProxy<UserEvent>) {
+    if !settings.save() {
+        log("settings: could not save");
+    }
+    let _ = to_loop.send_event(UserEvent::Ticks(settings.clone()));
+}
+
+/// Probe the node, apply the pause the settings ask for, and say what the
+/// icon, tooltip and menu should show.
+fn refresh(
+    to_loop: &EventLoopProxy<UserEvent>,
+    settings: &mut Settings,
+    shown: &mut Shown,
+) -> View {
     let state = node::probe();
-    let service = node::service_installed();
     let running = state == NodeState::Running;
-    items.open.set_enabled(running);
-    items
-        .stop
-        .set_enabled(running && node::mesh_llm_exe().is_some());
-    items.start.set_enabled(!running && service);
+    // Only a stopped node needs to know: Start is off while it runs.
+    let service = !running && node::service_installed();
     let label = match (state, service) {
         (NodeState::Running, _) => "MeshLLM is running",
         (NodeState::Stopped, true) => "MeshLLM is stopped",
         (NodeState::Stopped, false) => "MeshLLM is stopped (run `mesh-llm setup` first)",
     };
-    items.status.set_text(label);
 
-    auto_game_mode(items, settings, shown);
+    auto_game_mode(to_loop, settings, shown);
     let decision = policy::decide(Inputs {
         pause: settings.pause,
         game_mode: settings.game_mode,
@@ -292,10 +405,7 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
     if decision.end_until_away {
         log("you are away: the pause ends");
         settings.pause = Pause::Off;
-        if !settings.save() {
-            log("settings: could not save");
-        }
-        items.show(settings);
+        save(settings, to_loop);
     }
     let mut activity = running.then(node::activity).flatten();
     if let Some(now) = activity {
@@ -315,21 +425,12 @@ fn refresh(tray: Option<&TrayIcon>, items: &Items, settings: &mut Settings, show
     } else {
         Local::Unknown
     };
-    let activity_label = activity_label(decision.hold, activity, local);
-    items.activity.set_text(&activity_label);
-
-    if shown.state != Some(state) {
-        if let Some(tray) = tray {
-            let _ = tray.set_icon(Some(icon::for_state(state)));
-        }
-        shown.state = Some(state);
-    }
-    let tooltip = format!("{label}\n{activity_label}");
-    if shown.tooltip != tooltip {
-        if let Some(tray) = tray {
-            let _ = tray.set_tooltip(Some(&tooltip));
-        }
-        shown.tooltip = tooltip;
+    View {
+        state,
+        label,
+        activity: activity_label(decision.hold, activity, local),
+        can_start: !running && service,
+        can_stop: running && node::mesh_llm_exe().is_some(),
     }
 }
 
@@ -345,7 +446,7 @@ enum Local {
 
 /// Start game mode when a game keeps the GPU busy, and end it once the GPU
 /// is quiet again, if the user ticked the option.
-fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
+fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, shown: &mut Shown) {
     if !settings.auto_game_mode && !settings.game_mode_by_tray {
         shown.gpu_since = None;
         return;
@@ -430,10 +531,7 @@ fn auto_game_mode(items: &Items, settings: &mut Settings, shown: &mut Shown) {
             settings.game_mode_by_tray = false;
         }
     }
-    if !settings.save() {
-        log("settings: could not save");
-    }
-    items.show(settings);
+    save(settings, to_loop);
 }
 
 /// Unload the node's models in game mode, load them back after it, and ask
@@ -494,7 +592,7 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
     }
 }
 
-/// Log how a `mesh-llm load` or `unload` ended, without blocking the loop.
+/// Log how a `mesh-llm load` or `unload` ended, without blocking the worker.
 fn run_logged(verb: &'static str, model: &str, child: Option<std::process::Child>) {
     let Some(child) = child else {
         log(&format!("{verb} {model}: mesh-llm could not be started"));
@@ -654,5 +752,30 @@ mod tests {
             activity_label(Some(Reason::GameMode), Some(SHARING), Local::Loaded),
             "Game mode: models unloaded"
         );
+    }
+    #[test]
+    fn a_click_toggles_from_the_settings_the_worker_holds() {
+        let start = Settings::default();
+        let paused = apply(Click::Pause(Pause::Indefinite), &start);
+        assert_eq!(paused.pause, Pause::Indefinite);
+        // The other pause replaces it; the same one ends it.
+        let until_away = apply(Click::Pause(Pause::UntilAway), &paused);
+        assert_eq!(until_away.pause, Pause::UntilAway);
+        assert_eq!(apply(Click::Pause(Pause::UntilAway), &until_away), start);
+        // Two quick clicks come back to where they started.
+        let twice = apply(Click::OnBattery, &apply(Click::OnBattery, &start));
+        assert_eq!(twice, start);
+        assert_eq!(apply(Click::AwayAfter(30), &start).away_after_mins, 30);
+    }
+
+    #[test]
+    fn a_click_on_game_mode_makes_it_the_users() {
+        let by_tray = Settings {
+            game_mode: true,
+            game_mode_by_tray: true,
+            ..Settings::default()
+        };
+        let ended = apply(Click::GameMode, &by_tray);
+        assert!(!ended.game_mode && !ended.game_mode_by_tray);
     }
 }
