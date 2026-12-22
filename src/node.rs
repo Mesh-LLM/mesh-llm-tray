@@ -236,6 +236,8 @@ pub struct Activity {
     pub held: bool,
     /// Whether the node takes work from the mesh right now.
     pub accepting_remote: bool,
+    /// Its config makes a pause lower the node's priority, and nothing else.
+    pub deprioritized: bool,
 }
 
 /// `None` when the node does not answer or predates the activity API.
@@ -248,11 +250,19 @@ pub fn activity() -> Option<Activity> {
     let runtime: serde_json::Value = (status == 200)
         .then(|| serde_json::from_str(&body).ok())
         .flatten()?;
+    activity_in(&activity, &runtime)
+}
+
+/// The state in the replies of `/api/runtime/activity` and `/api/runtime`.
+fn activity_in(activity: &serde_json::Value, runtime: &serde_json::Value) -> Option<Activity> {
     Some(Activity {
         held: activity.get("override_mode")?.as_str()? == "active",
         accepting_remote: runtime
             .pointer("/capabilities/accepting_remote")?
             .as_bool()?,
+        deprioritized: activity
+            .get("effective_state")
+            .is_some_and(|state| state == "accepting_deprioritized"),
     })
 }
 
@@ -422,6 +432,20 @@ mod tests {
             ]
         );
         assert_eq!(models_in(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_pause_that_only_lowers_the_priority_is_told_apart() {
+        // What MeshLLM 0.80.0 replies with `response = "reduce_priority"`.
+        let read = |state: &str| {
+            let activity = serde_json::json!({"effective_state": state,
+                "override_mode": "active", "detector_category": "unavailable"});
+            let runtime = serde_json::json!({"capabilities": {"accepting_remote": true}});
+            activity_in(&activity, &runtime).unwrap()
+        };
+        let lowered = read("accepting_deprioritized");
+        assert!(lowered.held && lowered.accepting_remote && lowered.deprioritized);
+        assert!(!read("accepting").deprioritized);
     }
 
     #[test]

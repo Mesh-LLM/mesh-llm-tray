@@ -1032,6 +1032,17 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
             Some(reason),
             Some(Activity {
                 accepting_remote: true,
+                deprioritized: true,
+                ..
+            }),
+        ) if reason != Reason::GameMode => {
+            "Pause only lowers the priority: the node config has response = \"reduce_priority\""
+                .into()
+        }
+        (
+            Some(reason),
+            Some(Activity {
+                accepting_remote: true,
                 ..
             }),
         ) if reason != Reason::GameMode => {
@@ -1120,10 +1131,12 @@ mod tests {
     const SHARING: Activity = Activity {
         held: false,
         accepting_remote: true,
+        deprioritized: false,
     };
     const PAUSED: Activity = Activity {
         held: true,
         accepting_remote: false,
+        deprioritized: false,
     };
 
     #[test]
@@ -1170,6 +1183,24 @@ mod tests {
         assert_eq!(
             activity_label(Some(Reason::GameMode), Some(SHARING), Local::NoModel),
             "Game mode: models unloaded"
+        );
+    }
+
+    #[test]
+    fn a_pause_that_only_lowers_the_priority_does_not_ask_for_what_is_set() {
+        let lowered = Activity {
+            held: true,
+            deprioritized: true,
+            ..SHARING
+        };
+        let label = activity_label(Some(Reason::Paused), Some(lowered), Local::Loaded);
+        // Turning the policy on is not what is missing.
+        assert!(!label.contains("enabled = true"), "{label}");
+        assert!(label.contains("reduce_priority"), "{label}");
+        // Windows cuts a tooltip at 127 characters.
+        assert!(
+            format!("MeshLLM is running\n{label}").len() < 128,
+            "{label}"
         );
     }
 

@@ -5,6 +5,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 ## Unreleased
 
 - A `settings.json` that does not read, after an edit by hand for instance, is kept as `settings.broken.json` and the log says so. Before, the tray started from the defaults without a word and the next click wrote them over the file, with the names under `not_games` and the models game mode had to load back.
+- With `response = "reduce_priority"` in the node config, the menu says that a pause only lowers the priority of the node. Before, it asked to set `enabled = true`, which was already there.
 
 ## 0.4.3 (2026-12-22)
 
