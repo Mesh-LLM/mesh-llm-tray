@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+/// Where Windows' startup apps list keeps what the user switched off.
+const CHOICES_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const VALUE: &str = "MeshLLM tray";
 const INSTALL_DIR: &str = r"Programs\MeshLLM Tray";
 const EXE_NAME: &str = "mesh-llm-tray.exe";
@@ -18,14 +21,28 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Ticked only when the value starts the stable copy: a value left by an
-/// older version, or pointing at a build folder or a download, is not the
-/// setup this menu item promises, and ticking it again repairs it.
+/// Ticked only when Windows will start the icon: its own startup list can
+/// switch it off and leave the value where it is.
 pub fn is_enabled() -> bool {
+    is_registered() && !switched_off(startup_choice().as_deref())
+}
+
+/// Whether the value starts the stable copy: one left by an older version, or
+/// pointing at a build folder or a download, is not the setup this menu item
+/// promises, and ticking it again repairs it.
+fn is_registered() -> bool {
     match (registered_command(), stable_exe()) {
         (Some(command), Some(stable)) => starts(&command, &stable),
         _ => false,
     }
+}
+
+/// Windows' startup list leaves the Run value in place and notes the user's
+/// choice beside it: the first byte is odd for off.
+fn switched_off(choice: Option<&[u8]>) -> bool {
+    choice
+        .and_then(|bytes| bytes.first())
+        .is_some_and(|first| first % 2 == 1)
 }
 
 /// Whether a Run command line starts `exe`, quoted or not.
@@ -33,17 +50,35 @@ fn starts(command: &str, exe: &Path) -> bool {
     same_path(Path::new(command.trim().trim_matches('"')), exe)
 }
 
-/// The Run value's command line, read through the registry API rather than
-/// `reg query`, whose output follows the console code page.
-#[cfg(windows)]
+/// The Run value's command line.
 fn registered_command() -> Option<String> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let units: Vec<u16> = query(RUN_KEY, VALUE)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn startup_choice() -> Option<Vec<u8>> {
+    query(CHOICES_KEY, VALUE)
+}
+
+/// A text or binary value under a key of the user's, read through the registry
+/// API rather than `reg query`, whose output follows the console code page.
+#[cfg(windows)]
+fn query(key: &str, value: &str) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW,
+    };
 
     let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
-    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value = wide(VALUE);
-    let mut buffer = vec![0u16; 1024];
-    let mut bytes = (buffer.len() * 2) as u32;
+    let subkey = wide(key.strip_prefix(r"HKCU\")?);
+    let value = wide(value);
+    let mut buffer = vec![0u8; 2048];
+    let mut bytes = buffer.len() as u32;
     // SAFETY: both names are NUL-terminated UTF-16, `buffer` holds `bytes`
     // bytes, and the call writes at most that many.
     let status = unsafe {
@@ -51,22 +86,18 @@ fn registered_command() -> Option<String> {
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
             value.as_ptr(),
-            RRF_RT_REG_SZ,
+            RRF_RT_REG_SZ | RRF_RT_REG_BINARY,
             std::ptr::null_mut(),
             buffer.as_mut_ptr().cast(),
             &mut bytes,
         )
     };
-    if status != 0 {
-        return None;
-    }
-    // `bytes` counts the terminating NUL.
-    let len = (bytes as usize / 2).saturating_sub(1).min(buffer.len());
-    Some(String::from_utf16_lossy(&buffer[..len]))
+    buffer.truncate(bytes as usize);
+    (status == 0).then_some(buffer)
 }
 
 #[cfg(not(windows))]
-fn registered_command() -> Option<String> {
+fn query(_key: &str, _value: &str) -> Option<Vec<u8>> {
     None
 }
 
@@ -82,9 +113,15 @@ pub fn set(enabled: bool) -> bool {
         return false;
     }
     let quoted = format!("\"{}\"", target.display());
-    reg(&[
+    if !reg(&[
         "add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &quoted, "/f",
-    ])
+    ]) {
+        return false;
+    }
+    // Asked for here, after an "off" in Windows' list: the last one counts.
+    // There is usually nothing to remove, so its own result says little.
+    reg(&["delete", CHOICES_KEY, "/v", VALUE, "/f"]);
+    !switched_off(startup_choice().as_deref())
 }
 
 /// Where Windows starts the icon from.
@@ -97,7 +134,7 @@ pub fn stable_exe() -> Option<PathBuf> {
 /// running a new version once is enough to update. `None` when there is
 /// nothing to do, else whether the copy was replaced.
 pub fn update_copy() -> Option<bool> {
-    let target = stable_exe().filter(|_| is_enabled())?;
+    let target = stable_exe().filter(|_| is_registered())?;
     let current = std::env::current_exe().ok()?;
     if same_file(&current, &target) || !is_older(&target) {
         return None;
@@ -222,6 +259,41 @@ mod tests {
             r#""C:\Users\Jane\dev\mesh-llm-tray\target\debug\mesh-llm-tray.exe""#,
             stable
         ));
+    }
+
+    #[test]
+    fn windows_own_startup_list_can_switch_it_off() {
+        // What Windows writes: 2 for on, 3 for off and then when.
+        assert!(!switched_off(None));
+        assert!(!switched_off(Some(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert!(switched_off(Some(&[
+            3, 0, 0, 0, 0x5a, 0x1c, 0x8e, 0x33, 0x9f, 0x42, 0xdc, 0x01
+        ])));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_values_read_back() {
+        let key = format!(r"HKCU\Software\mesh-llm-tray-test-{}", std::process::id());
+        assert_eq!(query(&key, "off"), None);
+        assert!(reg(&[
+            "add",
+            &key,
+            "/v",
+            "off",
+            "/t",
+            "REG_BINARY",
+            "/d",
+            "0300",
+            "/f"
+        ]));
+        assert!(reg(&[
+            "add", &key, "/v", "run", "/t", "REG_SZ", "/d", "é", "/f"
+        ]));
+        let (off, run) = (query(&key, "off"), query(&key, "run"));
+        assert!(reg(&["delete", &key, "/f"]));
+        assert_eq!(off, Some(vec![3, 0]));
+        assert_eq!(run, Some(vec![0xe9, 0, 0, 0]));
     }
 
     #[test]
