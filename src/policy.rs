@@ -331,6 +331,12 @@ pub fn game_over(inputs: &AutoInputs) -> bool {
     quiet.is_some_and(|quiet| quiet >= inputs.quiet_after)
 }
 
+/// Whether a game is on for sure: one runs, or another program has kept the
+/// GPU busy long enough.
+pub fn game_on(inputs: &AutoInputs) -> bool {
+    inputs.game_running || matches!(inputs.gpu, Some(Gpu::BusyFor(busy)) if busy >= AUTO_GAME_AFTER)
+}
+
 /// Start game mode once a game has held the GPU for a while, and end it once
 /// the GPU has been quiet for a while, only when the tray started it. A game
 /// mode the user turned on by hand is theirs to end.
@@ -348,13 +354,10 @@ pub fn auto_game(inputs: AutoInputs) -> AutoStep {
             AutoStep::Stay
         };
     }
-    if !inputs.enabled || !inputs.armed {
-        return AutoStep::Stay;
-    }
-    match inputs.gpu {
-        _ if inputs.game_running => AutoStep::Start,
-        Some(Gpu::BusyFor(busy)) if busy >= AUTO_GAME_AFTER => AutoStep::Start,
-        _ => AutoStep::Stay,
+    if inputs.enabled && inputs.armed && game_on(&inputs) {
+        AutoStep::Start
+    } else {
+        AutoStep::Stay
     }
 }
 

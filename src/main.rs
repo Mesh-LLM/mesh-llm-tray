@@ -127,6 +127,9 @@ struct Shown {
     /// When a game was last running for sure, so its exit can end game mode
     /// even when the GPU cannot be read.
     game_seen: Option<Instant>,
+    /// The tray that ran before started the current game mode, and this one has
+    /// seen no game yet.
+    resumed: bool,
     /// The program the menu offers to leave out.
     detected: Option<String>,
 }
@@ -189,6 +192,7 @@ impl Shown {
             auto_armed: true,
             // The game may have exited while no tray was there to see it.
             game_seen: settings.game_mode_by_tray.then(Instant::now),
+            resumed: settings.game_mode_by_tray,
             detected: None,
         }
     }
@@ -625,6 +629,9 @@ fn refresh(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
     Unknown,
+    /// Game mode is on, resumed at start, and its models stay until a game is
+    /// seen.
+    Kept,
     /// Game mode is on and models are still on their way out.
     Unloading,
     /// Game mode is on and the node did not unload a model.
@@ -688,7 +695,7 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
         shown.detected.take(),
         settings.game_mode_by_tray,
     );
-    let mut inputs = AutoInputs {
+    let inputs = AutoInputs {
         enabled: settings.auto_game_mode,
         game_mode: settings.game_mode,
         started_by_tray: settings.game_mode_by_tray,
@@ -698,11 +705,7 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
         game_gone_for,
         quiet_after: settings.game_quiet(),
     };
-    if policy::game_over(&inputs) {
-        shown.auto_armed = true;
-        inputs.armed = true;
-    }
-    match policy::auto_game(inputs) {
+    match auto_step(inputs, shown) {
         AutoStep::Stay => return,
         AutoStep::Start => {
             log(&format!(
@@ -728,6 +731,37 @@ fn auto_game_mode(to_loop: &EventLoopProxy<UserEvent>, settings: &mut Settings, 
         }
     }
     save(settings, to_loop);
+}
+
+/// What automatic game mode does on one poll, after noting whether the game is
+/// over or on.
+fn auto_step(mut inputs: AutoInputs, shown: &mut Shown) -> AutoStep {
+    if policy::game_over(&inputs) {
+        shown.auto_armed = true;
+        inputs.armed = true;
+    }
+    if policy::game_on(&inputs) {
+        shown.resumed = false;
+    }
+    policy::auto_game(inputs)
+}
+
+/// Whether game mode leaves the models alone for now: it was on when the last
+/// tray ended, and no game has been seen since. After a restart of Windows the
+/// node has loaded its models again, and nothing needs their room.
+fn keeps_models(settings: &Settings, shown: &Shown) -> bool {
+    settings.game_mode_by_tray && shown.resumed
+}
+
+/// What the tray asks of the node's models on one poll.
+fn plan(settings: &Settings, shown: &Shown, models: &[policy::Model]) -> policy::GamePlan {
+    if keeps_models(settings, shown) {
+        return policy::GamePlan {
+            remember: settings.game_models.clone(),
+            ..Default::default()
+        };
+    }
+    policy::game_plan(settings.game_mode, models, &settings.game_models)
 }
 
 /// The node's models, those it was asked to unload marked as leaving.
@@ -761,7 +795,7 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
     shown
         .loads
         .retain(|name, _| missing.contains(name) && (!settings.game_mode || loads[name].pending()));
-    let mut plan = policy::game_plan(settings.game_mode, &models, &settings.game_models);
+    let mut plan = plan(settings, shown, &models);
     for model in &plan.unload {
         if policy::ask_unload(unloads.get(&model.target).copied()) {
             log(&format!("game mode: unloading {}", model.name));
@@ -800,6 +834,8 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
         Local::LoadingBack
     } else if models.is_empty() {
         Local::NoModel
+    } else if keeps_models(settings, shown) {
+        Local::Kept
     } else if settings.game_mode {
         let failed = |model: &policy::Model| {
             unloads
@@ -870,6 +906,9 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
             }),
         ) if reason != Reason::GameMode => {
             "Pause not applied: set [runtime.activity] enabled = true in the node config".into()
+        }
+        (Some(Reason::GameMode), _) if local == Local::Kept => {
+            "Game mode: no game seen yet, models kept".into()
         }
         (Some(Reason::GameMode), _) if local == Local::Unloading => {
             "Game mode: unloading models...".into()
@@ -1007,6 +1046,10 @@ mod tests {
             "Game mode: unloading models..."
         );
         assert_eq!(
+            activity_label(Some(Reason::GameMode), Some(PAUSED), Local::Kept),
+            "Game mode: no game seen yet, models kept"
+        );
+        assert_eq!(
             activity_label(Some(Reason::GameMode), Some(PAUSED), Local::NotUnloaded),
             "Game mode: models still loaded, see the log"
         );
@@ -1130,6 +1173,96 @@ mod tests {
         assert_eq!(plan.load, ["a"]);
         let loads = asked(&shown.loads);
         assert_eq!(policy::ask_load(loads.get("a").copied()), AskLoad::Now);
+    }
+
+    /// The settings on disk when the tray, or Windows, ends during a game.
+    fn left_during_a_game() -> Settings {
+        Settings {
+            auto_game_mode: true,
+            game_mode: true,
+            game_mode_by_tray: true,
+            game_models: vec!["a".into()],
+            ..Settings::default()
+        }
+    }
+
+    fn poll(settings: &Settings, shown: &mut Shown, game_running: bool, gpu: Gpu) -> AutoStep {
+        let inputs = AutoInputs {
+            enabled: settings.auto_game_mode,
+            game_mode: settings.game_mode,
+            started_by_tray: settings.game_mode_by_tray,
+            armed: shown.auto_armed,
+            gpu: Some(gpu),
+            game_running,
+            game_gone_for: None,
+            quiet_after: settings.game_quiet(),
+        };
+        auto_step(inputs, shown)
+    }
+
+    fn loaded() -> [policy::Model; 1] {
+        [policy::Model {
+            name: "a".into(),
+            target: "runtime-1".into(),
+            leaving: false,
+        }]
+    }
+
+    #[test]
+    fn a_restart_of_windows_during_game_mode_does_not_unload_the_models_again() {
+        let mut settings = left_during_a_game();
+        let mut shown = Shown::new(&settings);
+        // The node has loaded "a" again, and no game runs. Something drawing
+        // for a moment at sign-in is no game.
+        for gpu in [
+            Gpu::QuietFor(Duration::ZERO),
+            Gpu::BusyFor(Duration::from_secs(3)),
+        ] {
+            assert_eq!(poll(&settings, &mut shown, false, gpu), AutoStep::Stay);
+            let plan = plan(&settings, &shown, &loaded());
+            assert!(plan.unload.is_empty(), "unloaded for no game: {gpu:?}");
+            assert_eq!(plan.remember, settings.game_models);
+        }
+        let quiet = Gpu::QuietFor(settings.game_quiet());
+        assert_eq!(poll(&settings, &mut shown, false, quiet), AutoStep::End);
+        settings.game_mode = false;
+        settings.game_mode_by_tray = false;
+        // "a" is there: nothing to load, nothing left to give back.
+        let plan = plan(&settings, &shown, &loaded());
+        assert_eq!(plan, policy::GamePlan::default());
+    }
+
+    #[test]
+    fn a_new_tray_unloads_what_the_node_loaded_again_while_the_game_runs() {
+        let settings = left_during_a_game();
+        for (game_running, gpu) in [
+            (true, Gpu::QuietFor(Duration::ZERO)),
+            (false, Gpu::BusyFor(policy::AUTO_GAME_AFTER)),
+        ] {
+            let mut shown = Shown::new(&settings);
+            let step = poll(&settings, &mut shown, game_running, gpu);
+            assert_eq!(step, AutoStep::Stay);
+            assert_eq!(plan(&settings, &shown, &loaded()).unload, loaded());
+            // A quiet moment after that changes nothing.
+            poll(&settings, &mut shown, false, Gpu::QuietFor(Duration::ZERO));
+            assert_eq!(plan(&settings, &shown, &loaded()).unload, loaded());
+        }
+    }
+
+    #[test]
+    fn a_game_mode_turned_on_by_hand_unloads_without_a_game() {
+        // Kept across a restart of Windows.
+        let by_hand = Settings {
+            game_mode_by_tray: false,
+            ..left_during_a_game()
+        };
+        let shown = Shown::new(&by_hand);
+        assert_eq!(plan(&by_hand, &shown, &loaded()).unload, loaded());
+        // Or turned off then on again after the last tray left one of its own.
+        let by_tray = left_during_a_game();
+        let shown = Shown::new(&by_tray);
+        let by_hand = apply(Click::GameMode, &apply(Click::GameMode, &by_tray));
+        assert_eq!(plan(&by_hand, &shown, &loaded()).unload, loaded());
     }
 
     #[test]
