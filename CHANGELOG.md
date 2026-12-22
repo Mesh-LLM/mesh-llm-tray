@@ -2,7 +2,7 @@
 
 Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https://semver.org/) and each one is a `vX.Y.Z` tag with a [GitHub release](https://github.com/Mesh-LLM/mesh-llm-tray/releases).
 
-## Unreleased
+## 0.4.3 (2026-12-22)
 
 - **Stop node** also ends the background service when its scheduled task runs a script of your own instead of mesh-llm's service host. Before, such a script started the node again.
 
