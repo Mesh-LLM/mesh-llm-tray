@@ -255,7 +255,8 @@ pub struct Unanswered {
     pub node: Serving,
     console: Open,
     clients: Option<Open>,
-    /// The processor time the node had used when its clients' port was asked.
+    /// The processor time the node had used when its clients' port was asked,
+    /// or when the count started again.
     cpu: Duration,
 }
 
@@ -279,6 +280,11 @@ impl Unanswered {
     /// Ask on the port of its clients, again when they got an answer there.
     pub fn ask_clients(&mut self, client_port: Option<u16>) {
         self.clients = Open::ask(client_port.unwrap_or(DEFAULT_CLIENT_PORT), "/v1/models");
+        self.count_again();
+    }
+
+    /// Count the processor time of the node from now on.
+    pub fn count_again(&mut self) {
         self.cpu = self.node.process.cpu_time().unwrap_or_default();
     }
 

@@ -838,20 +838,29 @@ fn follow_silence(shown: &mut Shown, silent: bool) -> Duration {
         return Duration::ZERO;
     }
     let now = Instant::now();
-    let goes_on = |mute: &mut Mute| {
+    let waits = |mute: &Mute| {
         let asked = mute.asked.as_ref();
-        mute.silence.goes_on(now) && asked.is_none_or(|(asked, _)| asked.console_waits())
+        asked.is_none_or(|(asked, _)| asked.console_waits())
     };
-    if !shown.mute.as_mut().is_some_and(goes_on) {
-        shown.mute = Some(Mute {
-            silence: Silence::starts(now),
-            asked: None,
-            told: false,
-        });
+    if !shown.mute.as_ref().is_some_and(waits) {
+        shown.mute = None;
     }
-    let Some(mute) = &mut shown.mute else {
-        return Duration::ZERO;
-    };
+    let mute = shown.mute.get_or_insert_with(|| Mute {
+        silence: Silence::starts(now),
+        asked: None,
+        told: false,
+    });
+    if !mute.silence.goes_on(now) {
+        // The time counts from now on, but the requests stay open: Windows
+        // refuses new connections to a program that has left 200 waiting,
+        // which the polls alone reach in about 8 minutes.
+        mute.silence = Silence::starts(now);
+        mute.told = false;
+        if let Some((asked, since)) = &mut mute.asked {
+            asked.count_again();
+            *since = Duration::ZERO;
+        }
+    }
     let lasted = mute.silence.lasted();
     match &mut mute.asked {
         Some((asked, _)) if asked.cpu_if_silent().is_some() => {}
@@ -1712,6 +1721,24 @@ mod tests {
         let shown = silent();
         drop(ports);
         assert!(unanswering(&settings, &shown, None).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_requests_left_open_outlive_a_sleep_of_the_pc() {
+        let ports = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let mut shown = Shown::new(&Settings::default());
+        // Polled for 20 seconds, then not for 40.
+        let start = Instant::now() - Duration::from_secs(60);
+        shown.mute = Some(mute(&ports, start, 20));
+        shown.mute.as_mut().unwrap().asked.as_mut().unwrap().1 = Duration::from_secs(10);
+        assert_eq!(follow_silence(&mut shown, true), Duration::ZERO);
+        let mute = shown.mute.as_ref().unwrap();
+        assert!(!mute.told);
+        // A frozen node may take no new connection by now.
+        let (asked, since) = mute.asked.as_ref().unwrap();
+        assert!(asked.cpu_if_silent().is_some());
+        assert_eq!(*since, Duration::ZERO);
     }
 
     #[cfg(windows)]
