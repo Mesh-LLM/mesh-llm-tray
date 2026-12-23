@@ -148,7 +148,8 @@ struct Shown {
     no_gpu_memory: Arc<AtomicBool>,
     /// What became of a node the tray had to restart, and since when.
     recovery: Option<(Cause, Recovery, Instant)>,
-    /// When the tray last restarted a node by itself.
+    /// When the tray last restarted a frozen node. One that lost the GPU does not
+    /// count: it may freeze on the same day.
     restarted: Option<Instant>,
     /// The node while it takes connections and answers none.
     mute: Option<Mute>,
@@ -954,8 +955,7 @@ fn restart(settings: &Settings, shown: &mut Shown, node: &node::Serving, cause: 
         Recovery::ByHand
     } else if node.end() {
         log("restarting the node");
-        node::start();
-        shown.restarted = Some(Instant::now());
+        start_again(shown, cause, node::start);
         shown.held = false;
         node_is_down(settings, shown);
         Recovery::Restarting { again: false }
@@ -965,6 +965,14 @@ fn restart(settings: &Settings, shown: &mut Shown, node: &node::Serving, cause: 
     };
     shown.recovery = Some((cause, recovery, Instant::now()));
     matches!(recovery, Recovery::Restarting { .. })
+}
+
+/// Start a node the tray has ended.
+fn start_again(shown: &mut Shown, cause: Cause, start: impl FnOnce()) {
+    start();
+    if cause == Cause::Frozen {
+        shown.restarted = Some(Instant::now());
+    }
 }
 
 /// What a node that holds its port says of its restart.
@@ -1014,8 +1022,7 @@ fn follow_recovery(shown: &mut Shown, local: Local, game_mode: bool, silent: boo
         (_, Cause::Frozen) => "the node restarted, but does not answer",
     });
     if matches!(after, Recovery::Restarting { .. }) {
-        node::start();
-        shown.restarted = Some(Instant::now());
+        start_again(shown, cause, node::start);
     }
     shown.recovery = Some((cause, after, Instant::now()));
 }
@@ -1637,6 +1644,15 @@ mod tests {
             follow_recovery(&mut shown, Local::Loaded, false, false);
             assert_eq!(recovery(&shown), None);
         }
+    }
+
+    #[test]
+    fn a_node_that_lost_the_gpu_may_still_freeze_on_the_same_day() {
+        let mut shown = Shown::new(&Settings::default());
+        start_again(&mut shown, Cause::Gpu, || {});
+        assert!(shown.restarted.is_none());
+        start_again(&mut shown, Cause::Frozen, || {});
+        assert!(shown.restarted.is_some());
     }
 
     #[test]

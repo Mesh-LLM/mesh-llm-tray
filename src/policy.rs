@@ -264,7 +264,7 @@ const FROZEN_AFTER: Duration = Duration::from_secs(600);
 /// The longest time between two polls of a node that says nothing. One takes 7
 /// seconds, the waits for its answers included.
 const LONGEST_POLL: Duration = Duration::from_secs(30);
-/// How long after it restarted a node by itself the tray leaves a frozen one.
+/// How long after it restarted a frozen node the tray leaves another one.
 const RESTART_AGAIN_AFTER: Duration = Duration::from_secs(24 * 3600);
 
 /// How long a node has said nothing, as the polls saw it.
@@ -305,7 +305,7 @@ pub struct Unanswering {
     pub game: bool,
     /// A load or an unload was sent to it and has not ended.
     pub asked: bool,
-    /// How long ago the tray last restarted a node by itself.
+    /// How long ago the tray last restarted a frozen node.
     pub restarted: Option<Duration>,
 }
 
