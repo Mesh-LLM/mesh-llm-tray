@@ -154,7 +154,14 @@ struct Drawn {
     tooltip: Option<String>,
     /// How many views in a row it refused.
     refused: u32,
+    /// Views since it last took the icon.
+    views: u32,
 }
+
+/// How many views until the icon is sent again though it did not change, about
+/// a minute. When the taskbar starts again and does not take the icon back,
+/// nothing else says it is gone.
+const SEND_AGAIN: u32 = 20;
 
 impl Drawn {
     /// Bring the icon to a view. What Windows refuses, as when the taskbar is
@@ -168,8 +175,10 @@ impl Drawn {
         set_icon: impl FnOnce() -> bool,
         set_tooltip: impl FnOnce() -> bool,
     ) -> bool {
-        if self.state != Some(state) && set_icon() {
-            self.state = Some(state);
+        self.views += 1;
+        if self.state != Some(state) || self.views >= SEND_AGAIN {
+            self.state = set_icon().then_some(state);
+            self.views = 0;
         }
         if self.tooltip.as_deref() != Some(tooltip) && set_tooltip() {
             self.tooltip = Some(tooltip.to_string());
@@ -185,21 +194,12 @@ impl Drawn {
 
 impl Shown {
     fn new(settings: &Settings) -> Self {
-        // Models still to see back were asked for by the tray that ran
-        // before, maybe a second ago: the node may be loading them now.
-        let asked_before = if settings.game_mode {
-            &[]
-        } else {
-            settings.game_models.as_slice()
-        };
         Self {
             // An override still set by an earlier run is the tray's to lift.
             held: true,
             unloads: HashMap::new(),
-            loads: asked_before
-                .iter()
-                .map(|model| (model.clone(), Request::sent(None, Arc::default())))
-                .collect(),
+            // The tray that ran before may have asked for them a second ago.
+            loads: already_loading(settings, &HashMap::new()),
             gpu: gpu::Monitor::default(),
             gpu_since: None,
             auto_armed: true,
@@ -228,6 +228,28 @@ impl Request {
             answered,
         }
     }
+}
+
+/// The models still to see back after game mode, as if they had just been asked
+/// for: the node may be loading them now, and must not load them twice. The
+/// tries so far still count, so one the node dies on is given up in the end.
+fn already_loading(
+    settings: &Settings,
+    loads: &HashMap<String, Request>,
+) -> HashMap<String, Request> {
+    if settings.game_mode {
+        // Nothing is asked for before it ends.
+        return HashMap::new();
+    }
+    let request = |model: &String| Request {
+        tries: loads.get(model).map_or(1, |request| request.tries),
+        ..Request::sent(None, Arc::default())
+    };
+    settings
+        .game_models
+        .iter()
+        .map(|model| (model.clone(), request(model)))
+        .collect()
 }
 
 /// Where each request stands now.
@@ -721,10 +743,8 @@ fn refresh(
     } else if running {
         game_mode(settings, shown)
     } else {
-        // A stopped node forgot what it was asked.
-        shown.unloads.clear();
-        shown.loads.clear();
-        Local::Unknown
+        node_is_down(settings, shown);
+        Local::Stopped
     };
     View {
         state,
@@ -734,6 +754,13 @@ fn refresh(
         can_start,
         can_stop: running && !stopping && node::serving().is_some(),
     }
+}
+
+/// A stopped node forgot what it was asked, and loads its own models as it
+/// starts again.
+fn node_is_down(settings: &Settings, shown: &mut Shown) {
+    shown.unloads.clear();
+    shown.loads = already_loading(settings, &shown.loads);
 }
 
 /// The first line of the menu.
@@ -755,6 +782,9 @@ fn node_label(
 /// What the tray knows of the node's own models, for the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
+    /// No node runs.
+    Stopped,
+    /// The node does not say.
     Unknown,
     /// The node finishes its requests before it stops.
     Stopping,
@@ -1032,6 +1062,17 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
             Some(reason),
             Some(Activity {
                 accepting_remote: true,
+                deprioritized: true,
+                ..
+            }),
+        ) if reason != Reason::GameMode => {
+            "Pause only lowers the priority: the node config has response = \"reduce_priority\""
+                .into()
+        }
+        (
+            Some(reason),
+            Some(Activity {
+                accepting_remote: true,
                 ..
             }),
         ) if reason != Reason::GameMode => {
@@ -1046,9 +1087,16 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
         (Some(Reason::GameMode), _) if local == Local::NotUnloaded => {
             "Game mode: models still loaded, see the log".into()
         }
+        (Some(Reason::GameMode), _) if local == Local::Unknown => {
+            "Game mode: the node does not answer, its models may still be loaded".into()
+        }
+        // Too busy to answer in time, or older than the activity API.
+        (Some(reason), None) if local != Local::Stopped && reason != Reason::GameMode => {
+            "Pause not confirmed: the node does not answer".into()
+        }
         (Some(reason), _) => reason.label().into(),
-        (None, Some(_)) if local == Local::LoadingBack => "Loading models back...".into(),
-        (None, Some(_)) if local == Local::NoModel => "Not sharing: no model loaded".into(),
+        (None, _) if local == Local::LoadingBack => "Loading models back...".into(),
+        (None, _) if local == Local::NoModel => "Not sharing: no model loaded".into(),
         (
             None,
             Some(Activity {
@@ -1057,7 +1105,8 @@ fn activity_label(hold: Option<Reason>, activity: Option<Activity>, local: Local
             }),
         ) => "Sharing with the mesh".into(),
         (None, Some(_)) => "Not taking mesh work".into(),
-        (None, None) => "Not sharing".into(),
+        (None, None) if local == Local::Stopped => "Not sharing".into(),
+        (None, None) => "The node does not say whether it shares".into(),
     }
 }
 
@@ -1120,10 +1169,12 @@ mod tests {
     const SHARING: Activity = Activity {
         held: false,
         accepting_remote: true,
+        deprioritized: false,
     };
     const PAUSED: Activity = Activity {
         held: true,
         accepting_remote: false,
+        deprioritized: false,
     };
 
     #[test]
@@ -1133,7 +1184,7 @@ mod tests {
             activity_label(None, Some(SHARING), loaded),
             "Sharing with the mesh"
         );
-        assert_eq!(activity_label(None, None, loaded), "Not sharing");
+        assert_eq!(activity_label(None, None, Local::Stopped), "Not sharing");
         assert_eq!(
             activity_label(Some(Reason::OnBattery), Some(PAUSED), loaded),
             "Paused on battery"
@@ -1170,6 +1221,44 @@ mod tests {
         assert_eq!(
             activity_label(Some(Reason::GameMode), Some(SHARING), Local::NoModel),
             "Game mode: models unloaded"
+        );
+    }
+
+    #[test]
+    fn the_menu_does_not_claim_what_a_running_node_did_not_say() {
+        for local in [Local::Loaded, Local::Unknown] {
+            let paused = activity_label(Some(Reason::Paused), None, local);
+            assert_eq!(paused, "Pause not confirmed: the node does not answer");
+            let shares = activity_label(None, None, local);
+            assert_eq!(shares, "The node does not say whether it shares");
+        }
+        let game = activity_label(Some(Reason::GameMode), None, Local::Unknown);
+        assert!(!game.contains("unloaded"), "{game}");
+        // What it did say still shows, and a stopped node shares nothing.
+        assert_eq!(
+            activity_label(Some(Reason::GameMode), None, Local::NoModel),
+            "Game mode: models unloaded"
+        );
+        let stopped = |hold| activity_label(hold, None, Local::Stopped);
+        assert_eq!(stopped(Some(Reason::Paused)), Reason::Paused.label());
+        assert_eq!(stopped(None), "Not sharing");
+    }
+
+    #[test]
+    fn a_pause_that_only_lowers_the_priority_does_not_ask_for_what_is_set() {
+        let lowered = Activity {
+            held: true,
+            deprioritized: true,
+            ..SHARING
+        };
+        let label = activity_label(Some(Reason::Paused), Some(lowered), Local::Loaded);
+        // Turning the policy on is not what is missing.
+        assert!(!label.contains("enabled = true"), "{label}");
+        assert!(label.contains("reduce_priority"), "{label}");
+        // Windows cuts a tooltip at 127 characters.
+        assert!(
+            format!("MeshLLM is running\n{label}").len() < 128,
+            "{label}"
         );
     }
 
@@ -1239,6 +1328,26 @@ mod tests {
             .filter(|_| drawn.update(running, "up", || false, || false))
             .collect();
         assert_eq!(again, [4, 8, 16, 32]);
+    }
+
+    #[test]
+    fn an_icon_lost_with_the_taskbar_is_noticed() {
+        let mut drawn = Drawn::default();
+        let running = NodeState::Running;
+        drawn.update(running, "up", || true, || true);
+        // Nothing changes, and the icon is still sent now and then.
+        let mut sent = 0;
+        for _ in 0..60 {
+            let send = || {
+                sent += 1;
+                true
+            };
+            assert!(!drawn.update(running, "up", send, || panic!("already drawn")));
+        }
+        assert_eq!(sent, 3);
+        // Explorer started again and the icon is gone: it is created again.
+        let again = (1..=60).find(|_| drawn.update(running, "up", || false, || true));
+        assert_eq!(again, Some(SEND_AGAIN + 3));
     }
 
     #[test]
@@ -1480,6 +1589,32 @@ mod tests {
         // During game mode nothing was asked for yet.
         settings.game_mode = true;
         assert!(Shown::new(&settings).loads.is_empty());
+    }
+
+    #[test]
+    fn a_node_that_starts_again_is_not_asked_at_once_for_what_it_loads_itself() {
+        let mut settings = Settings {
+            game_models: vec!["a".into()],
+            ..Settings::default()
+        };
+        let mut shown = Shown::new(&settings);
+        let second = Request {
+            tries: 2,
+            ..Request::sent(None, Arc::default())
+        };
+        shown.loads.insert("a".into(), second);
+        // Down for several polls.
+        for _ in 0..3 {
+            node_is_down(&settings, &mut shown);
+        }
+        let loads = asked(&shown.loads);
+        assert_eq!(policy::ask_load(loads.get("a").copied()), AskLoad::Wait);
+        // Loading "a" may be what ended the node: that is not tried for ever.
+        assert_eq!(loads["a"].tries, 2);
+        // During game mode there is nothing to wait for once it ends.
+        settings.game_mode = true;
+        node_is_down(&settings, &mut shown);
+        assert!(shown.loads.is_empty());
     }
 
     #[test]

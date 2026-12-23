@@ -50,7 +50,7 @@ pub fn to_leave_out(
     started: bool,
 ) -> Option<String> {
     match detected {
-        // A full-screen game or a process that left has no file name to keep.
+        // A game that hides its name or a process that left has none to keep.
         Some(program) => program
             .to_lowercase()
             .ends_with(".exe")
@@ -60,11 +60,24 @@ pub fn to_leave_out(
 }
 
 /// The file name of the first running game, if any: a program from a game
-/// library, else "a full-screen game" when one holds exclusive full screen.
-/// Those in `not_games` are passed over.
+/// library, else the one that holds exclusive full screen. Those in
+/// `not_games` are passed over.
 pub fn running_game(not_games: &[String]) -> Option<String> {
-    imp::library_game(not_games)
-        .or_else(|| imp::exclusive_full_screen().then(|| "a full-screen game".into()))
+    imp::library_game(not_games).or_else(|| {
+        imp::exclusive_full_screen()
+            .then(imp::foreground_program)
+            .flatten()
+            .filter(|program| is_full_screen_game(program, not_games))
+    })
+}
+
+/// Whether the program in front counts as a game while one holds exclusive
+/// full screen. The desktop or this tray in front means it is losing it.
+fn is_full_screen_game(program: &str, not_games: &[String]) -> bool {
+    !["explorer.exe", "mesh-llm-tray.exe"]
+        .iter()
+        .any(|shell| program.eq_ignore_ascii_case(shell))
+        && !is_left_out(program, not_games)
 }
 
 #[cfg(windows)]
@@ -82,6 +95,9 @@ mod imp {
     };
     use windows_sys::Win32::UI::Shell::{
         QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
     };
 
     /// The full path of a process, `None` when it cannot be opened (another
@@ -103,6 +119,10 @@ mod imp {
         ok.then(|| String::from_utf16_lossy(&buffer[..len as usize]))
     }
 
+    fn file_name(path: &str) -> &str {
+        path.rsplit(['\\', '/']).next().unwrap_or(path)
+    }
+
     pub fn library_game(not_games: &[String]) -> Option<String> {
         // SAFETY: plain call; the handle is checked and closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -119,7 +139,7 @@ mod imp {
             if let Some(path) = image_path(entry.th32ProcessID)
                 && is_game_path(&path)
             {
-                let program = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+                let program = file_name(&path);
                 found = (!is_left_out(program, not_games)).then(|| program.to_string());
             }
             // SAFETY: as above.
@@ -138,6 +158,23 @@ mod imp {
         let ok = unsafe { SHQueryUserNotificationState(&mut state) } == 0;
         ok && state == QUNS_RUNNING_D3D_FULL_SCREEN
     }
+
+    /// The file name of the program in front, `None` when no window is.
+    pub fn foreground_program() -> Option<String> {
+        // SAFETY: plain call.
+        let window = unsafe { GetForegroundWindow() };
+        if window.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        // SAFETY: `pid` is a valid out pointer; a window that closed gives 0.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        let path = image_path(pid);
+        // A game protected from other programs does not give its name.
+        Some(path.map_or("a full-screen game".into(), |path| {
+            file_name(&path).to_string()
+        }))
+    }
 }
 
 #[cfg(not(windows))]
@@ -148,6 +185,10 @@ mod imp {
 
     pub fn exclusive_full_screen() -> bool {
         false
+    }
+
+    pub fn foreground_program() -> Option<String> {
+        None
     }
 }
 
@@ -192,6 +233,21 @@ mod tests {
     fn this_machine_answers_without_failing() {
         // Whatever runs here, the probe returns instead of failing.
         let _ = running_game(&[]);
+        if let Some(program) = imp::foreground_program() {
+            assert!(!program.is_empty() && !program.contains('\\'), "{program}");
+        }
+    }
+
+    #[test]
+    fn a_full_screen_program_can_be_left_out() {
+        let not_games = ["mpc-hc64.exe".to_string()];
+        assert!(is_full_screen_game("mpc-hc64.exe", &[]));
+        assert!(!is_full_screen_game("MPC-HC64.exe", &not_games));
+        assert!(is_full_screen_game("doom.exe", &not_games));
+        // One that hides its name still counts.
+        assert!(is_full_screen_game("a full-screen game", &not_games));
+        // The tray's own menu over a program left out is no game.
+        assert!(!is_full_screen_game("mesh-llm-tray.exe", &not_games));
     }
 
     #[test]
