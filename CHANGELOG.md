@@ -9,6 +9,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 - When a running node does not answer, the menu says so. Before, it could read "Paused", "Not sharing" or "Game mode: models unloaded" while the node did the opposite.
 - **Not a game** also works for a program in exclusive full screen, such as a video player. Before, the menu could not name it, and a program already left out started game mode again as soon as it went full screen.
 - A node that stops and starts again while game mode gives its models back is not asked at once for models it loads by itself as it starts. A model the node dies on is given up after 5 tries; before, each restart started the count again.
+- An icon that Windows does not take back after Explorer restarts comes back within about a minute. Before, it stayed missing until the icon or its text had to change.
 
 ## 0.4.3 (2026-12-22)
 

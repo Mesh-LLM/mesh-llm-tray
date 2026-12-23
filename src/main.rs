@@ -154,7 +154,14 @@ struct Drawn {
     tooltip: Option<String>,
     /// How many views in a row it refused.
     refused: u32,
+    /// Views since it last took the icon.
+    views: u32,
 }
+
+/// How many views until the icon is sent again though it did not change, about
+/// a minute. When the taskbar starts again and does not take the icon back,
+/// nothing else says it is gone.
+const SEND_AGAIN: u32 = 20;
 
 impl Drawn {
     /// Bring the icon to a view. What Windows refuses, as when the taskbar is
@@ -168,8 +175,10 @@ impl Drawn {
         set_icon: impl FnOnce() -> bool,
         set_tooltip: impl FnOnce() -> bool,
     ) -> bool {
-        if self.state != Some(state) && set_icon() {
-            self.state = Some(state);
+        self.views += 1;
+        if self.state != Some(state) || self.views >= SEND_AGAIN {
+            self.state = set_icon().then_some(state);
+            self.views = 0;
         }
         if self.tooltip.as_deref() != Some(tooltip) && set_tooltip() {
             self.tooltip = Some(tooltip.to_string());
@@ -1319,6 +1328,26 @@ mod tests {
             .filter(|_| drawn.update(running, "up", || false, || false))
             .collect();
         assert_eq!(again, [4, 8, 16, 32]);
+    }
+
+    #[test]
+    fn an_icon_lost_with_the_taskbar_is_noticed() {
+        let mut drawn = Drawn::default();
+        let running = NodeState::Running;
+        drawn.update(running, "up", || true, || true);
+        // Nothing changes, and the icon is still sent now and then.
+        let mut sent = 0;
+        for _ in 0..60 {
+            let send = || {
+                sent += 1;
+                true
+            };
+            assert!(!drawn.update(running, "up", send, || panic!("already drawn")));
+        }
+        assert_eq!(sent, 3);
+        // Explorer started again and the icon is gone: it is created again.
+        let again = (1..=60).find(|_| drawn.update(running, "up", || false, || true));
+        assert_eq!(again, Some(SEND_AGAIN + 3));
     }
 
     #[test]
