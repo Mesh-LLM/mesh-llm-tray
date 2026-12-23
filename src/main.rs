@@ -949,23 +949,22 @@ fn recover_gpu(settings: &Settings, shown: &mut Shown, hold: Option<Reason>) -> 
 /// End a node and run its task again, when that task started it. True when it
 /// was restarted.
 fn restart(settings: &Settings, shown: &mut Shown, node: &node::Serving, cause: Cause) -> bool {
-    let restarted = node::can_start() && node.is_the_tasks() && node.end();
-    if restarted {
+    let recovery = if !node::can_start() || !node.is_the_tasks() {
+        log("the tray cannot restart this node: stop it and start it again");
+        Recovery::ByHand
+    } else if node.end() {
         log("restarting the node");
         node::start();
         shown.restarted = Some(Instant::now());
         shown.held = false;
         node_is_down(settings, shown);
-    } else {
-        log("the tray cannot restart this node: stop it and start it again");
-    }
-    let recovery = if restarted {
         Recovery::Restarting { again: false }
     } else {
-        Recovery::ByHand
+        log("the node has not exited yet: the tray starts it again once it has");
+        Recovery::Ending
     };
     shown.recovery = Some((cause, recovery, Instant::now()));
-    restarted
+    matches!(recovery, Recovery::Restarting { .. })
 }
 
 /// What a node that holds its port says of its restart.
@@ -992,25 +991,31 @@ fn follow_recovery(shown: &mut Shown, local: Local, game_mode: bool, silent: boo
         Local::Stopped if !node::port_is_taken() => Seen::Nobody,
         _ => seen(cause, local, game_mode, silent),
     };
-    let Recovery::Restarting { again } = before else {
-        if before != Recovery::Done && seen == Seen::Models {
-            shown.recovery = None;
+    let after = match before {
+        Recovery::Restarting { again } => policy::follow_restart(again, since.elapsed(), seen),
+        Recovery::Ending if seen != Seen::Models => policy::follow_end(since.elapsed(), seen),
+        _ => {
+            if before != Recovery::Done && seen == Seen::Models {
+                shown.recovery = None;
+            }
+            return;
         }
-        return;
     };
-    let after = policy::follow_restart(again, since.elapsed(), seen);
     if after == before {
         return;
     }
     log(match (after, cause) {
+        (Recovery::Restarting { again: false }, _) => "the node has exited: starting it again",
+        (Recovery::ByHand, _) => "the node has not exited: stop it and start it again",
         (Recovery::Done, Cause::Gpu) => "the node restarted and its models are back",
         (Recovery::Done, Cause::Frozen) => "the node restarted and answers",
         (Recovery::Restarting { .. }, _) => "the node did not start: starting it once more",
         (_, Cause::Gpu) => "the node restarted, but its models are not back",
         (_, Cause::Frozen) => "the node restarted, but does not answer",
     });
-    if after == (Recovery::Restarting { again: true }) {
+    if matches!(after, Recovery::Restarting { .. }) {
         node::start();
+        shown.restarted = Some(Instant::now());
     }
     shown.recovery = Some((cause, after, Instant::now()));
 }
@@ -1023,10 +1028,10 @@ const SILENT: &str = "If this lasts, stop the node and start it again";
 /// is what it says otherwise.
 fn recovery_label(cause: Cause, recovery: Recovery, since: Duration, usual: String) -> String {
     match (recovery, cause) {
-        (Recovery::Restarting { .. }, Cause::Gpu) => {
+        (Recovery::Ending | Recovery::Restarting { .. }, Cause::Gpu) => {
             "The GPU restarted: restarting the node to use it".into()
         }
-        (Recovery::Restarting { .. }, Cause::Frozen) => {
+        (Recovery::Ending | Recovery::Restarting { .. }, Cause::Frozen) => {
             "The node no longer answered: restarting it".into()
         }
         (Recovery::Done, _) if since >= TOLD_FOR => usual,
@@ -1529,6 +1534,7 @@ mod tests {
         assert!(done.starts_with(&usual()) && done.contains("restarted"));
         assert_eq!(label(Recovery::Done, TOLD_FOR), usual());
         for recovery in [
+            Recovery::Ending,
             Recovery::Restarting { again: false },
             Recovery::Failed,
             Recovery::ByHand,
@@ -1624,7 +1630,7 @@ mod tests {
         follow_recovery(&mut shown, Local::Loaded, false, false);
         assert_eq!(recovery(&shown), Some(Recovery::Done));
         // One that stayed without them has nothing left to say once they are.
-        for left in [Recovery::Failed, Recovery::ByHand] {
+        for left in [Recovery::Ending, Recovery::Failed, Recovery::ByHand] {
             shown.recovery = Some((Cause::Gpu, left, Instant::now()));
             follow_recovery(&mut shown, Local::LoadingBack, false, false);
             assert_eq!(recovery(&shown), Some(left));

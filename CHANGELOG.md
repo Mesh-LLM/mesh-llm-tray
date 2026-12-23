@@ -8,6 +8,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 - A node that still runs but serves nobody any more is no longer called running. After a minute without an answer, the menu says "MeshLLM does not answer" and the icon turns grey. Before, the icon stayed green, since Windows itself takes the connections of such a node.
 - The tray restarts such a node by itself, at most once a day, and the menu says so. It does so only when a request has waited for 10 minutes on the console and another on the port of the clients, the node used less than 1 % of a processor core meanwhile, no game runs, nothing pauses or stops the node, no model is being loaded or unloaded, and the `mesh-llm` scheduled task started that node. A node that is only slow answers in the end, and the 10 minutes start again when the PC slept.
 - A frozen node is also restarted when the PC slept, or was too busy to run the tray, after the node had been silent for about 8 minutes. Windows takes no new connection to such a node by then, so the tray keeps the requests it had left open instead of asking again.
+- A node that takes more than 5 seconds to exit when the tray restarts it is started again as soon as it has gone, instead of staying stopped.
 
 ## 0.4.4 (2026-12-23)
 

@@ -332,6 +332,8 @@ pub enum Cause {
 /// What became of a node the tray had to restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
+    /// The tray told it to end, and it has not exited yet.
+    Ending,
     /// The tray ended it and started it again, twice when nothing came.
     Restarting { again: bool },
     /// Its models are back.
@@ -361,6 +363,18 @@ pub enum Seen {
     Models,
     /// It runs, and the tray gave up on its models.
     NoModel,
+}
+
+/// Where a node that takes its time to exit stands, `since` it was told to: it
+/// is started again once it has gone. A process gives back all its memory first,
+/// which takes long on a PC that has none left. After a while, whoever ends it
+/// is not the tray any more.
+pub fn follow_end(since: Duration, seen: Seen) -> Recovery {
+    match seen {
+        _ if since >= NODE_PATIENCE => Recovery::ByHand,
+        Seen::Nobody => Recovery::Restarting { again: false },
+        Seen::Models | Seen::NoModel | Seen::Busy => Recovery::Ending,
+    }
 }
 
 /// How long after a start that brought nothing the tray starts the node again.
@@ -783,6 +797,22 @@ mod tests {
         assert!(!Recovery::may_restart(Some(Recovery::ByHand)));
         // The next driver update, weeks later.
         assert!(Recovery::may_restart(Some(Recovery::Done)));
+    }
+
+    #[test]
+    fn a_node_that_takes_its_time_to_exit_is_started_again() {
+        let secs = Duration::from_secs;
+        assert_eq!(follow_end(secs(3), Seen::Busy), Recovery::Ending);
+        assert_eq!(follow_end(secs(599), Seen::NoModel), Recovery::Ending);
+        assert_eq!(
+            follow_end(secs(20), Seen::Nobody),
+            Recovery::Restarting { again: false }
+        );
+        // Someone else ended it, long after: the tray does not start it.
+        assert_eq!(follow_end(secs(600), Seen::Nobody), Recovery::ByHand);
+        assert_eq!(follow_end(secs(600), Seen::Busy), Recovery::ByHand);
+        // Nothing to end again meanwhile.
+        assert!(!Recovery::may_restart(Some(Recovery::Ending)));
     }
 
     #[test]
