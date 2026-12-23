@@ -18,7 +18,9 @@ mod settings;
 mod single_instance;
 
 use node::{Activity, NodeState};
-use policy::{AskLoad, Asked, AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason, StopStep};
+use policy::{
+    AskLoad, Asked, AutoInputs, AutoStep, Gpu, Inputs, Pause, Reason, Recovery, Seen, StopStep,
+};
 use settings::{AWAY_CHOICES, Settings};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,6 +35,9 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 const POLL: Duration = Duration::from_secs(3);
 /// While the node stops, which should not take longer than its requests.
 const STOP_POLL: Duration = Duration::from_secs(1);
+
+/// How long the menu says that the tray restarted the node by itself.
+const TOLD_FOR: Duration = Duration::from_secs(12 * 3600);
 
 /// How long Quit waits for the worker to save the last clicks.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
@@ -138,6 +143,10 @@ struct Shown {
     detected: Option<String>,
     /// The node on its way to a stop.
     stopping: Option<Stopping>,
+    /// The GPU refused its memory to the last load sent.
+    no_gpu_memory: Arc<AtomicBool>,
+    /// What became of a node that lost the GPU, and since when.
+    recovery: Option<(Recovery, Instant)>,
 }
 
 /// A click on Stop, until the node has ended.
@@ -208,6 +217,8 @@ impl Shown {
             resumed: settings.game_mode_by_tray,
             detected: None,
             stopping: None,
+            no_gpu_memory: Arc::default(),
+            recovery: None,
         }
     }
 }
@@ -543,7 +554,11 @@ fn work(orders: &Receiver<Order>, mut settings: Settings, to_loop: &EventLoopPro
                     // Keep the tick only if the registry agrees.
                     let _ = to_loop.send_event(UserEvent::Autostart(autostart::is_enabled()));
                 }
-                Order::Stop => stop(&mut shown, node::serving),
+                Order::Stop => {
+                    // The user wants no node any more.
+                    shown.recovery = None;
+                    stop(&mut shown, node::serving);
+                }
                 Order::Refresh => {}
                 Order::Quit => {
                     if shown.stopping.is_some() {
@@ -593,7 +608,8 @@ fn keep_stopping(settings: &mut Settings, shown: &mut Shown) -> bool {
         StopStep::Unload(models) => {
             for model in models {
                 log(&format!("stopping the node: unloading {}", model.name));
-                let answered = run_logged("unload", &model.name, node::unload(&model.target));
+                let child = node::unload(&model.target);
+                let answered = run_logged("unload", &model.name, child, Arc::default());
                 shown
                     .unloads
                     .insert(model.target, Request::sent(None, answered));
@@ -646,9 +662,7 @@ fn after_stop(settings: &Settings) -> Settings {
 /// Give back what the tray would have given back later: the pauses that end by
 /// themselves, and the models of a game mode it started, once its game is over.
 fn quit(settings: &Settings, shown: &Shown) {
-    let game_runs = matches!(shown.gpu_since, Some((true, _)))
-        || games::running_game(&settings.not_games).is_some();
-    let last = before_quit(settings, game_runs);
+    let last = before_quit(settings, game_runs(settings, shown));
     if last.game_mode_by_tray {
         log("quitting: a game still runs, its models stay unloaded until the next start");
     }
@@ -682,6 +696,11 @@ fn quit(settings: &Settings, shown: &Shown) {
             }
         }
     }
+}
+
+/// Whether a game runs, or another program keeps the GPU busy.
+fn game_runs(settings: &Settings, shown: &Shown) -> bool {
+    matches!(shown.gpu_since, Some((true, _))) || games::running_game(&settings.not_games).is_some()
 }
 
 /// Save the settings and make the ticks match them.
@@ -746,13 +765,121 @@ fn refresh(
         node_is_down(settings, shown);
         Local::Stopped
     };
+    follow_recovery(shown, local, settings.game_mode);
+    if running && !stopping && recover_gpu(settings, shown, decision.hold) {
+        return refresh(to_loop, settings, shown);
+    }
+    let mut activity = activity_label(decision.hold, activity, local);
+    if let Some((recovery, at)) = shown.recovery
+        && decision.hold.is_none()
+        && !stopping
+    {
+        activity = recovery_label(recovery, at.elapsed(), activity);
+    }
     View {
         state,
         label: node_label(state, stopping, can_start, node::is_the_services()),
-        activity: activity_label(decision.hold, activity, local),
+        activity,
         detected: shown.detected.clone(),
         can_start,
         can_stop: running && !stopping && node::serving().is_some(),
+    }
+}
+
+/// Restart a node that lost the GPU: only a new process gets the card back. Only
+/// when it was refused memory after a game, serves no model, and nothing holds
+/// it. True when it was restarted.
+fn recover_gpu(settings: &Settings, shown: &mut Shown, hold: Option<Reason>) -> bool {
+    if !shown.no_gpu_memory.load(Ordering::Acquire)
+        || !Recovery::may_restart(shown.recovery.map(|(recovery, _)| recovery))
+        || hold.is_some()
+        || asked(&shown.loads).values().any(|asked| asked.pending())
+        || game_runs(settings, shown)
+    {
+        return false;
+    }
+    // Looked at once for each refusal.
+    shown.no_gpu_memory.store(false, Ordering::Release);
+    let Some(node) = node::serving() else {
+        return false;
+    };
+    let lost = |age| policy::lost_its_card(age, &gpu::cards());
+    if !node.age().is_some_and(lost) || node::local_models().is_none_or(|models| !models.is_empty())
+    {
+        return false;
+    }
+    log("the GPU has restarted since the node started, and the node can no longer use it");
+    let restarted = node::can_start() && node.is_the_tasks() && node.end();
+    if restarted {
+        log("restarting the node");
+        node::start();
+        shown.held = false;
+        node_is_down(settings, shown);
+    } else {
+        log("the tray cannot restart this node: stop it and start it again");
+    }
+    let recovery = if restarted {
+        Recovery::Restarting { again: false }
+    } else {
+        Recovery::ByHand
+    };
+    shown.recovery = Some((recovery, Instant::now()));
+    restarted
+}
+
+/// What the models of a node that holds its port say of its restart.
+fn seen(local: Local, game_mode: bool) -> Seen {
+    match local {
+        Local::Loaded => Seen::Models,
+        // During game mode that is what was asked for.
+        Local::NoModel if !game_mode => Seen::NoModel,
+        _ => Seen::Busy,
+    }
+}
+
+/// See whether the models of a node that lost the GPU are back.
+fn follow_recovery(shown: &mut Shown, local: Local, game_mode: bool) {
+    let Some((before, since)) = shown.recovery else {
+        return;
+    };
+    let seen = match local {
+        Local::Stopped if !node::port_is_taken() => Seen::Nobody,
+        _ => seen(local, game_mode),
+    };
+    let Recovery::Restarting { again } = before else {
+        if before != Recovery::Done && seen == Seen::Models {
+            shown.recovery = None;
+        }
+        return;
+    };
+    let after = policy::follow_restart(again, since.elapsed(), seen);
+    if after == before {
+        return;
+    }
+    log(match after {
+        Recovery::Done => "the node restarted and its models are back",
+        Recovery::Restarting { .. } => "the node did not start: starting it once more",
+        _ => "the node restarted, but its models are not back",
+    });
+    if after == (Recovery::Restarting { again: true }) {
+        node::start();
+    }
+    shown.recovery = Some((after, Instant::now()));
+}
+
+/// The second line of the menu, about a node that lost the GPU. `usual` is what
+/// it says otherwise.
+fn recovery_label(recovery: Recovery, since: Duration, usual: String) -> String {
+    match recovery {
+        Recovery::Restarting { .. } => "The GPU restarted: restarting the node to use it".into(),
+        Recovery::Done if since < TOLD_FOR => {
+            format!("{usual}. The tray restarted the node because the GPU had restarted")
+        }
+        Recovery::Done => usual,
+        Recovery::Failed => {
+            "The GPU restarted, and the node has not loaded its models since: see the log".into()
+        }
+        Recovery::ByHand => "The GPU restarted: stop the node and start it again to use it".into(),
     }
 }
 
@@ -958,7 +1085,8 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
     for model in &plan.unload {
         if policy::ask_unload(unloads.get(&model.target).copied()) {
             log(&format!("game mode: unloading {}", model.name));
-            let answered = run_logged("unload", &model.name, node::unload(&model.target));
+            let child = node::unload(&model.target);
+            let answered = run_logged("unload", &model.name, child, Arc::default());
             let request = Request::sent(shown.unloads.get(&model.target), answered);
             shown.unloads.insert(model.target.clone(), request);
         }
@@ -968,7 +1096,9 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
             AskLoad::Wait => {}
             AskLoad::Now => {
                 log(&format!("game mode over: loading {name}"));
-                let answered = run_logged("load", name, node::load(name));
+                shown.no_gpu_memory = Arc::default();
+                let no_gpu_memory = shown.no_gpu_memory.clone();
+                let answered = run_logged("load", name, node::load(name), no_gpu_memory);
                 let request = Request::sent(shown.loads.get(name), answered);
                 shown.loads.insert(name.clone(), request);
             }
@@ -1012,11 +1142,13 @@ fn game_mode(settings: &mut Settings, shown: &mut Shown) -> Local {
 }
 
 /// Log how a `mesh-llm load` or `unload` ended, without blocking the worker.
-/// What it returns turns true once the node has answered.
+/// What it returns turns true once the node has answered, and `no_gpu_memory`
+/// before that when the GPU refused its memory.
 fn run_logged(
     verb: &'static str,
     model: &str,
     child: Option<std::process::Child>,
+    no_gpu_memory: Arc<AtomicBool>,
 ) -> Arc<AtomicBool> {
     let answered = Arc::new(AtomicBool::new(child.is_none()));
     let Some(child) = child else {
@@ -1032,6 +1164,9 @@ fn run_logged(
             |_| String::new(),
             |output| String::from_utf8_lossy(&output.stderr).into_owned(),
         );
+        if policy::refused_for_gpu_memory(&printed) {
+            no_gpu_memory.store(true, Ordering::Release);
+        }
         told.store(
             policy::answered(success, started.elapsed(), &printed),
             Ordering::Release,
@@ -1215,6 +1350,112 @@ mod tests {
             activity_label(Some(Reason::GameMode), Some(SHARING), Local::NoModel),
             "Game mode: models unloaded"
         );
+    }
+
+    #[test]
+    fn the_menu_says_that_the_tray_restarted_the_node() {
+        let usual = || activity_label(None, Some(SHARING), Local::Loaded);
+        let label = |recovery, since| recovery_label(recovery, since, usual());
+        let done = label(Recovery::Done, Duration::ZERO);
+        assert!(done.starts_with(&usual()) && done.contains("restarted"));
+        assert_eq!(label(Recovery::Done, TOLD_FOR), usual());
+        for recovery in [
+            Recovery::Restarting { again: false },
+            Recovery::Failed,
+            Recovery::ByHand,
+        ] {
+            let label = label(recovery, Duration::ZERO);
+            assert!(!label.contains("Sharing"), "{label}");
+        }
+        // Windows cuts a tooltip at 127 characters.
+        let longest = recovery_label(
+            Recovery::Done,
+            Duration::ZERO,
+            activity_label(None, None, Local::Loaded),
+        );
+        assert!(
+            format!("MeshLLM is running\n{longest}").len() < 128,
+            "{longest}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_load_the_gpu_refused_its_memory_is_noticed() {
+        let refused = |said: &str| {
+            let child = node::hidden("cmd")
+                .args(["/D", "/C", &format!("echo {said} 1>&2 & exit 1")])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .ok();
+            let no_gpu_memory = Arc::new(AtomicBool::new(false));
+            let _ = run_logged("load", "m", child, no_gpu_memory.clone());
+            // The thread that reads the command drops its copy at its end.
+            let asked = Instant::now();
+            while Arc::strong_count(&no_gpu_memory) > 1 && asked.elapsed().as_secs() < 30 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            no_gpu_memory.load(Ordering::Acquire)
+        };
+        assert!(refused("cudaMalloc failed: out of memory"));
+        assert!(!refused("no such model"));
+    }
+
+    #[test]
+    fn a_node_that_lost_the_gpu_is_left_alone_while_something_holds_it() {
+        let settings = Settings::default();
+        let refused = || {
+            let shown = Shown::new(&settings);
+            shown.no_gpu_memory.store(true, Ordering::Release);
+            shown
+        };
+        for hold in [Reason::GameMode, Reason::Paused, Reason::OnBattery] {
+            let mut shown = refused();
+            assert!(!recover_gpu(&settings, &mut shown, Some(hold)));
+            // Still to look at once nothing holds it.
+            assert!(shown.no_gpu_memory.load(Ordering::Acquire), "{hold:?}");
+        }
+        // Another model is loading, or a program keeps the GPU busy.
+        let mut shown = refused();
+        let sent = Request::sent(None, Arc::default());
+        shown.loads.insert("b".into(), sent);
+        assert!(!recover_gpu(&settings, &mut shown, None));
+        assert!(shown.no_gpu_memory.load(Ordering::Acquire));
+        let mut shown = refused();
+        shown.gpu_since = Some((true, Instant::now()));
+        assert!(!recover_gpu(&settings, &mut shown, None));
+        assert!(shown.no_gpu_memory.load(Ordering::Acquire));
+        // Restarted once already, without its models since.
+        let mut shown = refused();
+        shown.recovery = Some((Recovery::Failed, Instant::now()));
+        assert!(!recover_gpu(&settings, &mut shown, None));
+        assert!(shown.recovery.is_some_and(|(r, _)| r == Recovery::Failed));
+    }
+
+    #[test]
+    fn a_restarted_node_is_followed_until_its_models_are_back() {
+        let recovery = |shown: &Shown| shown.recovery.map(|(recovery, _)| recovery);
+        let restarting = Recovery::Restarting { again: false };
+        let mut shown = Shown::new(&Settings::default());
+        follow_recovery(&mut shown, Local::Loaded, false);
+        assert_eq!(recovery(&shown), None);
+        shown.recovery = Some((restarting, Instant::now()));
+        follow_recovery(&mut shown, Local::LoadingBack, false);
+        assert_eq!(recovery(&shown), Some(restarting));
+        assert_eq!(seen(Local::NoModel, false), Seen::NoModel);
+        // A game started meanwhile: no model is what was asked for.
+        assert_eq!(seen(Local::NoModel, true), Seen::Busy);
+        follow_recovery(&mut shown, Local::Loaded, false);
+        assert_eq!(recovery(&shown), Some(Recovery::Done));
+        // One that stayed without them has nothing left to say once they are.
+        for left in [Recovery::Failed, Recovery::ByHand] {
+            shown.recovery = Some((left, Instant::now()));
+            follow_recovery(&mut shown, Local::LoadingBack, false);
+            assert_eq!(recovery(&shown), Some(left));
+            follow_recovery(&mut shown, Local::Loaded, false);
+            assert_eq!(recovery(&shown), None);
+        }
     }
 
     #[test]

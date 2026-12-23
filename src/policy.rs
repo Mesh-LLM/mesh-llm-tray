@@ -230,6 +230,83 @@ pub fn answered(success: bool, took: Duration, output: &str) -> bool {
     success || took < GAVE_UP_WAITING || REFUSALS.iter().any(|text| output.contains(text))
 }
 
+/// Whether a load failed because the GPU gave the node no memory. `output` is
+/// what the command printed, with the reason llama.cpp gave.
+pub fn refused_for_gpu_memory(output: &str) -> bool {
+    output.contains("cudaMalloc failed")
+}
+
+/// An NVIDIA card, as another program than the node sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Card {
+    /// Since the card last started, with the PC or with its driver.
+    pub up_for: Duration,
+    pub total_mib: u64,
+    pub free_mib: u64,
+}
+
+/// Whether a node refused GPU memory has lost its card: the card started again
+/// after the node did, as an update of its driver makes it, and at least half of
+/// it is free. The node keeps its old access to the card, which gets no memory
+/// any more, until it ends. Free memory alone proves nothing: Windows also
+/// refuses it when the PC runs out of virtual memory, and a restart changes
+/// nothing to that.
+pub fn lost_its_card(node_age: Duration, cards: &[Card]) -> bool {
+    cards.iter().any(|card| {
+        card.up_for + Duration::from_secs(5) < node_age && card.free_mib * 2 >= card.total_mib
+    })
+}
+
+/// What became of a node that lost its card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// The tray ended it and started it again, twice when nothing came.
+    Restarting { again: bool },
+    /// Its models are back.
+    Done,
+    /// They are not.
+    Failed,
+    /// Not the tray's to start again.
+    ByHand,
+}
+
+impl Recovery {
+    /// Whether the tray may restart the node, which it tries only once: after a
+    /// restart that worked, only a card that starts again asks for another.
+    pub fn may_restart(recovery: Option<Self>) -> bool {
+        matches!(recovery, None | Some(Self::Done))
+    }
+}
+
+/// What the tray sees of a node it started again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// Nothing holds the console port.
+    Nobody,
+    /// It starts, or loads its models.
+    Busy,
+    /// The models are back.
+    Models,
+    /// It runs, and the tray gave up on its models.
+    NoModel,
+}
+
+/// How long after a start that brought nothing the tray starts the node again.
+const START_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Where a restart stands, `since` the last start. A start the Task Scheduler
+/// ignored, its task still ending, is worth one more; it ignores that one too
+/// when the node is only slow to take its port. A node that has just started
+/// lists no model yet: only one that stays so has failed.
+pub fn follow_restart(again: bool, since: Duration, seen: Seen) -> Recovery {
+    match seen {
+        Seen::Models => Recovery::Done,
+        Seen::Nobody | Seen::NoModel if since >= NODE_PATIENCE => Recovery::Failed,
+        Seen::Nobody if since >= START_PATIENCE => Recovery::Restarting { again: true },
+        Seen::Nobody | Seen::NoModel | Seen::Busy => Recovery::Restarting { again },
+    }
+}
+
 /// A load or an unload sent to the node.
 #[derive(Clone, Copy, Debug)]
 pub struct Asked {
@@ -484,6 +561,88 @@ mod tests {
         // Stuck: it does not even answer.
         assert_eq!(stop_step(Duration::ZERO, None, &none), StopStep::End);
         assert_eq!(stop_step(Duration::ZERO, Some(&[]), &none), StopStep::End);
+    }
+
+    #[test]
+    fn only_a_card_that_restarted_under_the_node_is_lost() {
+        let secs = Duration::from_secs;
+        let card = |up_for, free_mib| Card {
+            up_for: secs(up_for),
+            total_mib: 12_282,
+            free_mib,
+        };
+        // 2026-12-23, RTX 4070 Ti: driver updated at 12:09, node up since the
+        // evening before, model refused at 15:18.
+        let node = secs(64_848);
+        assert!(lost_its_card(node, &[card(11_360, 11_110)]));
+        // Another program fills the card: a restart would not help.
+        assert!(!lost_its_card(node, &[card(11_360, 900)]));
+        // The card is older than the node: the PC is out of virtual memory, or
+        // the tray has just restarted the node.
+        assert!(!lost_its_card(secs(60), &[card(11_360, 11_110)]));
+        assert!(!lost_its_card(secs(60), &[card(57, 11_110)]));
+        // No NVIDIA card, or a driver that does not say.
+        assert!(!lost_its_card(node, &[]));
+    }
+
+    #[test]
+    fn a_refusal_for_lack_of_gpu_memory_is_told_apart() {
+        // What mesh-llm 0.81.0 prints.
+        assert!(refused_for_gpu_memory(
+            "Failed to load runtime model\nReason: load Skippy runtime for model m: ModelError: \
+             failed to load llama model: ggml_backend_cuda_buffer_type_alloc_buffer: allocating \
+             1407.73 MiB on device 0: cudaMalloc failed: out of memory"
+        ));
+        assert!(!refused_for_gpu_memory(
+            "Failed to load runtime model\nReason: no such file"
+        ));
+    }
+
+    #[test]
+    fn a_node_that_lost_its_card_is_restarted_once() {
+        let secs = Duration::from_secs;
+        let restarting = |again| Recovery::Restarting { again };
+        assert!(Recovery::may_restart(None));
+        assert!(!Recovery::may_restart(Some(restarting(false))));
+        assert_eq!(
+            follow_restart(false, secs(59), Seen::Nobody),
+            restarting(false)
+        );
+        // Slow to load is no reason to start it again.
+        assert_eq!(
+            follow_restart(false, secs(900), Seen::Busy),
+            restarting(false)
+        );
+        assert_eq!(
+            follow_restart(false, secs(60), Seen::Nobody),
+            restarting(true)
+        );
+        assert_eq!(
+            follow_restart(true, secs(599), Seen::Nobody),
+            restarting(true)
+        );
+        assert_eq!(
+            follow_restart(true, secs(600), Seen::Nobody),
+            Recovery::Failed
+        );
+        // It answers before it lists the model it is loading.
+        assert_eq!(
+            follow_restart(false, secs(5), Seen::NoModel),
+            restarting(false)
+        );
+        assert_eq!(
+            follow_restart(false, secs(600), Seen::NoModel),
+            Recovery::Failed
+        );
+        assert_eq!(
+            follow_restart(false, secs(90), Seen::Models),
+            Recovery::Done
+        );
+        // Without its models back, never again by itself.
+        assert!(!Recovery::may_restart(Some(Recovery::Failed)));
+        assert!(!Recovery::may_restart(Some(Recovery::ByHand)));
+        // The next driver update, weeks later.
+        assert!(Recovery::may_restart(Some(Recovery::Done)));
     }
 
     #[test]

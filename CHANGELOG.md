@@ -2,6 +2,10 @@
 
 Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https://semver.org/) and each one is a `vX.Y.Z` tag with a [GitHub release](https://github.com/Mesh-LLM/mesh-llm-tray/releases).
 
+## Unreleased
+
+- When an update of the NVIDIA driver restarts the GPU under a running node, that node gets no GPU memory any more, and refused its models after the next game until someone restarted it. The tray now restarts it by itself, once, and the menu says so. It does so only when the card has started again since the node did, at least half of its memory is free, the node serves no model, no game runs and nothing pauses the node. A node that the `mesh-llm` scheduled task did not start is left alone, and the menu asks to restart it.
+
 ## 0.4.4 (2026-12-23)
 
 - A `settings.json` that does not read, after an edit by hand for instance, is kept as `settings.broken.json` and the log says so. Before, the tray started from the defaults without a word and the next click wrote them over the file, with the names under `not_games` and the models game mode had to load back.

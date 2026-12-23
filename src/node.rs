@@ -114,6 +114,12 @@ pub struct Serving {
     ends_task: bool,
 }
 
+/// Whether any process listens on the console port: a node that starts may hold
+/// it long before it answers.
+pub fn port_is_taken() -> bool {
+    process::listener(console_port()).is_some()
+}
+
 /// The node to stop: the process that listens on the console port, not the one
 /// an `owner.json` names, since two nodes asked for the same port both write it
 /// there. `None` when it is no node of its own, or not this user's to end.
@@ -150,6 +156,25 @@ impl Serving {
             service: None,
             ends_task: false,
         })
+    }
+
+    /// Whether the service's scheduled task started this node, so that running
+    /// the task again starts the same one. A node its user started by hand, with
+    /// options of its own, is not that one.
+    pub fn is_the_tasks(&self) -> bool {
+        self.ends_task
+            && (self.service.is_some()
+                || process::task_scheduler()
+                    .is_some_and(|scheduler| self.process.ancestors().contains(&scheduler)))
+    }
+
+    /// How long ago this node started.
+    pub fn age(&self) -> Option<Duration> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let started = u64::try_from(self.process.started_at_unix()?).ok()?;
+        now.checked_sub(Duration::from_secs(started))
     }
 
     /// End this node the way `mesh-llm stop` does, which would end every other
@@ -388,7 +413,7 @@ fn parse_reply(reply: &str) -> Option<(u16, String)> {
 }
 
 /// A command that never flashes a console window.
-fn hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub fn hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .stdin(Stdio::null())
