@@ -2,7 +2,7 @@
 //! so every case is a unit test.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The pause the user picked from the menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -257,7 +257,79 @@ pub fn lost_its_card(node_age: Duration, cards: &[Card]) -> bool {
     })
 }
 
-/// What became of a node that lost its card.
+/// How long a node says nothing before the menu stops calling it running.
+pub const SILENT_AFTER: Duration = Duration::from_secs(60);
+/// How long before the tray may take it for frozen.
+const FROZEN_AFTER: Duration = Duration::from_secs(600);
+/// The longest time between two polls of a node that says nothing. One takes 7
+/// seconds, the waits for its answers included.
+const LONGEST_POLL: Duration = Duration::from_secs(30);
+/// How long after it restarted a node by itself the tray leaves a frozen one.
+const RESTART_AGAIN_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+/// How long a node has said nothing, as the polls saw it.
+#[derive(Clone, Copy, Debug)]
+pub struct Silence {
+    from: Instant,
+    to: Instant,
+}
+
+impl Silence {
+    pub fn starts(now: Instant) -> Self {
+        Self { from: now, to: now }
+    }
+
+    /// One more poll without an answer. False when the last one is too old for
+    /// the time since to count: the PC slept, or could not even run the tray.
+    pub fn goes_on(&mut self, now: Instant) -> bool {
+        let polled = now.saturating_duration_since(self.to) <= LONGEST_POLL;
+        self.to = now;
+        polled
+    }
+
+    pub fn lasted(&self) -> Duration {
+        self.to.saturating_duration_since(self.from)
+    }
+}
+
+/// What the tray knows of a node that says nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Unanswering {
+    /// How long a request has waited for an answer on both of its ports.
+    pub waited: Duration,
+    /// The processor time it has used meanwhile.
+    pub cpu: Duration,
+    /// Paused, in game mode, or being stopped.
+    pub held: bool,
+    /// A game or another program keeps the GPU busy.
+    pub game: bool,
+    /// A load or an unload was sent to it and has not ended.
+    pub asked: bool,
+    /// How long ago the tray last restarted a node by itself.
+    pub restarted: Option<Duration>,
+}
+
+/// Whether a node is frozen for good, and the tray may restart it. One that
+/// works uses the processor, and a slow one ends up answering.
+pub fn restarts_frozen(node: Unanswering) -> bool {
+    node.waited >= FROZEN_AFTER
+        && node.cpu * 100 < node.waited
+        && !node.held
+        && !node.game
+        && !node.asked
+        && node.restarted.is_none_or(|ago| ago >= RESTART_AGAIN_AFTER)
+}
+
+/// Why the tray restarts a node by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// It lost the GPU.
+    Gpu,
+    /// It no longer answered.
+    Frozen,
+}
+
+/// What became of a node the tray had to restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
     /// The tray ended it and started it again, twice when nothing came.
@@ -596,6 +668,74 @@ mod tests {
         assert!(!refused_for_gpu_memory(
             "Failed to load runtime model\nReason: no such file"
         ));
+    }
+
+    #[test]
+    fn only_polls_close_together_count_as_silence() {
+        let secs = Duration::from_secs;
+        let start = Instant::now();
+        let mut silence = Silence::starts(start);
+        for poll in 1..=90 {
+            assert!(silence.goes_on(start + secs(poll * 7)));
+        }
+        assert_eq!(silence.lasted(), secs(630));
+        // The PC slept for an hour: Windows counts that time too.
+        assert!(!silence.goes_on(start + secs(630 + 3600)));
+        // A PC too busy to run the tray proves nothing about the node either.
+        let mut silence = Silence::starts(start);
+        assert!(silence.goes_on(start + secs(30)));
+        assert!(!silence.goes_on(start + secs(61)));
+    }
+
+    #[test]
+    fn only_a_frozen_node_nobody_holds_is_restarted() {
+        let secs = Duration::from_secs;
+        // 2026-12-23, mesh-llm 0.81.0: no answer on any port, no processor time.
+        let frozen = Unanswering {
+            waited: secs(600),
+            cpu: Duration::ZERO,
+            held: false,
+            game: false,
+            asked: false,
+            restarted: None,
+        };
+        assert!(restarts_frozen(frozen));
+        let spared = [
+            Unanswering {
+                waited: secs(599),
+                ..frozen
+            },
+            // It works on something: 1 % of one core.
+            Unanswering {
+                cpu: secs(6),
+                ..frozen
+            },
+            Unanswering {
+                held: true,
+                ..frozen
+            },
+            Unanswering {
+                game: true,
+                ..frozen
+            },
+            Unanswering {
+                asked: true,
+                ..frozen
+            },
+            Unanswering {
+                restarted: Some(secs(86_399)),
+                ..frozen
+            },
+        ];
+        for node in spared {
+            assert!(!restarts_frozen(node), "{node:?}");
+        }
+        // Another one, on another day.
+        let restarted = Some(secs(86_400));
+        assert!(restarts_frozen(Unanswering {
+            restarted,
+            ..frozen
+        }));
     }
 
     #[test]

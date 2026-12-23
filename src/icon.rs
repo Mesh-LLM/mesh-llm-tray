@@ -12,7 +12,7 @@ const BADGE_GREEN: [u8; 3] = [0x2e, 0xa0, 0x5c];
 pub fn for_state(state: NodeState) -> Icon {
     let rgba = match state {
         NodeState::Running => with_badge(LOGO),
-        NodeState::Stopped => greyed(LOGO),
+        NodeState::Silent | NodeState::Stopped => greyed(LOGO),
     };
     Icon::from_rgba(rgba, SIZE, SIZE).expect("a 32x32 RGBA buffer is a valid icon")
 }
