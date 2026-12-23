@@ -148,7 +148,8 @@ struct Shown {
     no_gpu_memory: Arc<AtomicBool>,
     /// What became of a node the tray had to restart, and since when.
     recovery: Option<(Cause, Recovery, Instant)>,
-    /// When the tray last restarted a node by itself.
+    /// When the tray last restarted a frozen node. One that lost the GPU does not
+    /// count: it may freeze on the same day.
     restarted: Option<Instant>,
     /// The node while it takes connections and answers none.
     mute: Option<Mute>,
@@ -838,20 +839,29 @@ fn follow_silence(shown: &mut Shown, silent: bool) -> Duration {
         return Duration::ZERO;
     }
     let now = Instant::now();
-    let goes_on = |mute: &mut Mute| {
+    let waits = |mute: &Mute| {
         let asked = mute.asked.as_ref();
-        mute.silence.goes_on(now) && asked.is_none_or(|(asked, _)| asked.console_waits())
+        asked.is_none_or(|(asked, _)| asked.console_waits())
     };
-    if !shown.mute.as_mut().is_some_and(goes_on) {
-        shown.mute = Some(Mute {
-            silence: Silence::starts(now),
-            asked: None,
-            told: false,
-        });
+    if !shown.mute.as_ref().is_some_and(waits) {
+        shown.mute = None;
     }
-    let Some(mute) = &mut shown.mute else {
-        return Duration::ZERO;
-    };
+    let mute = shown.mute.get_or_insert_with(|| Mute {
+        silence: Silence::starts(now),
+        asked: None,
+        told: false,
+    });
+    if !mute.silence.goes_on(now) {
+        // The time counts from now on, but the requests stay open: Windows
+        // refuses new connections to a program that has left 200 waiting,
+        // which the polls alone reach in about 8 minutes.
+        mute.silence = Silence::starts(now);
+        mute.told = false;
+        if let Some((asked, since)) = &mut mute.asked {
+            asked.count_again();
+            *since = Duration::ZERO;
+        }
+    }
     let lasted = mute.silence.lasted();
     match &mut mute.asked {
         Some((asked, _)) if asked.cpu_if_silent().is_some() => {}
@@ -940,23 +950,29 @@ fn recover_gpu(settings: &Settings, shown: &mut Shown, hold: Option<Reason>) -> 
 /// End a node and run its task again, when that task started it. True when it
 /// was restarted.
 fn restart(settings: &Settings, shown: &mut Shown, node: &node::Serving, cause: Cause) -> bool {
-    let restarted = node::can_start() && node.is_the_tasks() && node.end();
-    if restarted {
+    let recovery = if !node::can_start() || !node.is_the_tasks() {
+        log("the tray cannot restart this node: stop it and start it again");
+        Recovery::ByHand
+    } else if node.end() {
         log("restarting the node");
-        node::start();
-        shown.restarted = Some(Instant::now());
+        start_again(shown, cause, node::start);
         shown.held = false;
         node_is_down(settings, shown);
-    } else {
-        log("the tray cannot restart this node: stop it and start it again");
-    }
-    let recovery = if restarted {
         Recovery::Restarting { again: false }
     } else {
-        Recovery::ByHand
+        log("the node has not exited yet: the tray starts it again once it has");
+        Recovery::Ending
     };
     shown.recovery = Some((cause, recovery, Instant::now()));
-    restarted
+    matches!(recovery, Recovery::Restarting { .. })
+}
+
+/// Start a node the tray has ended.
+fn start_again(shown: &mut Shown, cause: Cause, start: impl FnOnce()) {
+    start();
+    if cause == Cause::Frozen {
+        shown.restarted = Some(Instant::now());
+    }
 }
 
 /// What a node that holds its port says of its restart.
@@ -983,25 +999,36 @@ fn follow_recovery(shown: &mut Shown, local: Local, game_mode: bool, silent: boo
         Local::Stopped if !node::port_is_taken() => Seen::Nobody,
         _ => seen(cause, local, game_mode, silent),
     };
-    let Recovery::Restarting { again } = before else {
-        if before != Recovery::Done && seen == Seen::Models {
-            shown.recovery = None;
+    let after = match before {
+        Recovery::Restarting { again } => policy::follow_restart(again, since.elapsed(), seen),
+        Recovery::Ending if seen != Seen::Models => policy::follow_end(since.elapsed(), seen),
+        _ => {
+            if before != Recovery::Done && seen == Seen::Models {
+                shown.recovery = None;
+            }
+            return;
         }
-        return;
     };
-    let after = policy::follow_restart(again, since.elapsed(), seen);
     if after == before {
         return;
     }
+    let runs = matches!(after, Recovery::Restarting { .. });
+    if runs && seen != Seen::Nobody {
+        // It came: from here on it only has to load its models.
+        shown.recovery = Some((cause, after, since));
+        return;
+    }
     log(match (after, cause) {
+        (Recovery::Restarting { again: false }, _) => "the node has exited: starting it again",
+        (Recovery::ByHand, _) => "the node has not exited: stop it and start it again",
         (Recovery::Done, Cause::Gpu) => "the node restarted and its models are back",
         (Recovery::Done, Cause::Frozen) => "the node restarted and answers",
         (Recovery::Restarting { .. }, _) => "the node did not start: starting it once more",
         (_, Cause::Gpu) => "the node restarted, but its models are not back",
         (_, Cause::Frozen) => "the node restarted, but does not answer",
     });
-    if after == (Recovery::Restarting { again: true }) {
-        node::start();
+    if runs {
+        start_again(shown, cause, node::start);
     }
     shown.recovery = Some((cause, after, Instant::now()));
 }
@@ -1014,10 +1041,10 @@ const SILENT: &str = "If this lasts, stop the node and start it again";
 /// is what it says otherwise.
 fn recovery_label(cause: Cause, recovery: Recovery, since: Duration, usual: String) -> String {
     match (recovery, cause) {
-        (Recovery::Restarting { .. }, Cause::Gpu) => {
+        (Recovery::Ending | Recovery::Restarting { .. }, Cause::Gpu) => {
             "The GPU restarted: restarting the node to use it".into()
         }
-        (Recovery::Restarting { .. }, Cause::Frozen) => {
+        (Recovery::Ending | Recovery::Restarting { .. }, Cause::Frozen) => {
             "The node no longer answered: restarting it".into()
         }
         (Recovery::Done, _) if since >= TOLD_FOR => usual,
@@ -1520,6 +1547,7 @@ mod tests {
         assert!(done.starts_with(&usual()) && done.contains("restarted"));
         assert_eq!(label(Recovery::Done, TOLD_FOR), usual());
         for recovery in [
+            Recovery::Ending,
             Recovery::Restarting { again: false },
             Recovery::Failed,
             Recovery::ByHand,
@@ -1603,9 +1631,12 @@ mod tests {
         let mut shown = Shown::new(&Settings::default());
         follow_recovery(&mut shown, Local::Loaded, false, false);
         assert_eq!(recovery(&shown), None);
-        shown.recovery = Some((Cause::Gpu, restarting, Instant::now()));
+        let since = Instant::now() - Duration::from_secs(30);
+        shown.recovery = Some((Cause::Gpu, restarting, since));
         follow_recovery(&mut shown, Local::LoadingBack, false, false);
-        assert_eq!(recovery(&shown), Some(restarting));
+        // It came, and is not started again if someone stops it now.
+        let came = Recovery::Restarting { again: true };
+        assert_eq!(shown.recovery, Some((Cause::Gpu, came, since)));
         assert_eq!(
             seen(Cause::Gpu, Local::NoModel, false, false),
             Seen::NoModel
@@ -1615,13 +1646,22 @@ mod tests {
         follow_recovery(&mut shown, Local::Loaded, false, false);
         assert_eq!(recovery(&shown), Some(Recovery::Done));
         // One that stayed without them has nothing left to say once they are.
-        for left in [Recovery::Failed, Recovery::ByHand] {
+        for left in [Recovery::Ending, Recovery::Failed, Recovery::ByHand] {
             shown.recovery = Some((Cause::Gpu, left, Instant::now()));
             follow_recovery(&mut shown, Local::LoadingBack, false, false);
             assert_eq!(recovery(&shown), Some(left));
             follow_recovery(&mut shown, Local::Loaded, false, false);
             assert_eq!(recovery(&shown), None);
         }
+    }
+
+    #[test]
+    fn a_node_that_lost_the_gpu_may_still_freeze_on_the_same_day() {
+        let mut shown = Shown::new(&Settings::default());
+        start_again(&mut shown, Cause::Gpu, || {});
+        assert!(shown.restarted.is_none());
+        start_again(&mut shown, Cause::Frozen, || {});
+        assert!(shown.restarted.is_some());
     }
 
     #[test]
@@ -1712,6 +1752,24 @@ mod tests {
         let shown = silent();
         drop(ports);
         assert!(unanswering(&settings, &shown, None).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_requests_left_open_outlive_a_sleep_of_the_pc() {
+        let ports = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let mut shown = Shown::new(&Settings::default());
+        // Polled for 20 seconds, then not for 40.
+        let start = Instant::now() - Duration::from_secs(60);
+        shown.mute = Some(mute(&ports, start, 20));
+        shown.mute.as_mut().unwrap().asked.as_mut().unwrap().1 = Duration::from_secs(10);
+        assert_eq!(follow_silence(&mut shown, true), Duration::ZERO);
+        let mute = shown.mute.as_ref().unwrap();
+        assert!(!mute.told);
+        // A frozen node may take no new connection by now.
+        let (asked, since) = mute.asked.as_ref().unwrap();
+        assert!(asked.cpu_if_silent().is_some());
+        assert_eq!(*since, Duration::ZERO);
     }
 
     #[cfg(windows)]

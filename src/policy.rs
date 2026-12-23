@@ -264,7 +264,7 @@ const FROZEN_AFTER: Duration = Duration::from_secs(600);
 /// The longest time between two polls of a node that says nothing. One takes 7
 /// seconds, the waits for its answers included.
 const LONGEST_POLL: Duration = Duration::from_secs(30);
-/// How long after it restarted a node by itself the tray leaves a frozen one.
+/// How long after it restarted a frozen node the tray leaves another one.
 const RESTART_AGAIN_AFTER: Duration = Duration::from_secs(24 * 3600);
 
 /// How long a node has said nothing, as the polls saw it.
@@ -305,7 +305,7 @@ pub struct Unanswering {
     pub game: bool,
     /// A load or an unload was sent to it and has not ended.
     pub asked: bool,
-    /// How long ago the tray last restarted a node by itself.
+    /// How long ago the tray last restarted a frozen node.
     pub restarted: Option<Duration>,
 }
 
@@ -332,7 +332,10 @@ pub enum Cause {
 /// What became of a node the tray had to restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
-    /// The tray ended it and started it again, twice when nothing came.
+    /// The tray told it to end, and it has not exited yet.
+    Ending,
+    /// The tray ended it and started it again. `again` once it needs no second
+    /// start: it has had it, or it came.
     Restarting { again: bool },
     /// Its models are back.
     Done,
@@ -363,19 +366,33 @@ pub enum Seen {
     NoModel,
 }
 
+/// Where a node that takes its time to exit stands, `since` it was told to: it
+/// is started again once it has gone. A process gives back all its memory first,
+/// which takes long on a PC that has none left. After a while, whoever ends it
+/// is not the tray any more.
+pub fn follow_end(since: Duration, seen: Seen) -> Recovery {
+    match seen {
+        _ if since >= NODE_PATIENCE => Recovery::ByHand,
+        Seen::Nobody => Recovery::Restarting { again: false },
+        Seen::Models | Seen::NoModel | Seen::Busy => Recovery::Ending,
+    }
+}
+
 /// How long after a start that brought nothing the tray starts the node again.
 const START_PATIENCE: Duration = Duration::from_secs(60);
 
 /// Where a restart stands, `since` the last start. A start the Task Scheduler
 /// ignored, its task still ending, is worth one more; it ignores that one too
-/// when the node is only slow to take its port. A node that has just started
-/// lists no model yet: only one that stays so has failed.
+/// when the node is only slow to take its port. A node that came and left is not
+/// started again: someone stopped it, or its service host starts it by itself.
+/// One that has just started lists no model yet: only one that stays so has
+/// failed.
 pub fn follow_restart(again: bool, since: Duration, seen: Seen) -> Recovery {
     match seen {
         Seen::Models => Recovery::Done,
         Seen::Nobody | Seen::NoModel if since >= NODE_PATIENCE => Recovery::Failed,
-        Seen::Nobody if since >= START_PATIENCE => Recovery::Restarting { again: true },
-        Seen::Nobody | Seen::NoModel | Seen::Busy => Recovery::Restarting { again },
+        Seen::Nobody if since < START_PATIENCE => Recovery::Restarting { again },
+        Seen::Nobody | Seen::NoModel | Seen::Busy => Recovery::Restarting { again: true },
     }
 }
 
@@ -751,7 +768,12 @@ mod tests {
         // Slow to load is no reason to start it again.
         assert_eq!(
             follow_restart(false, secs(900), Seen::Busy),
-            restarting(false)
+            restarting(true)
+        );
+        // It came, then someone stopped it: that is no start to try again.
+        assert_eq!(
+            follow_restart(true, secs(120), Seen::Nobody),
+            restarting(true)
         );
         assert_eq!(
             follow_restart(false, secs(60), Seen::Nobody),
@@ -768,7 +790,7 @@ mod tests {
         // It answers before it lists the model it is loading.
         assert_eq!(
             follow_restart(false, secs(5), Seen::NoModel),
-            restarting(false)
+            restarting(true)
         );
         assert_eq!(
             follow_restart(false, secs(600), Seen::NoModel),
@@ -783,6 +805,22 @@ mod tests {
         assert!(!Recovery::may_restart(Some(Recovery::ByHand)));
         // The next driver update, weeks later.
         assert!(Recovery::may_restart(Some(Recovery::Done)));
+    }
+
+    #[test]
+    fn a_node_that_takes_its_time_to_exit_is_started_again() {
+        let secs = Duration::from_secs;
+        assert_eq!(follow_end(secs(3), Seen::Busy), Recovery::Ending);
+        assert_eq!(follow_end(secs(599), Seen::NoModel), Recovery::Ending);
+        assert_eq!(
+            follow_end(secs(20), Seen::Nobody),
+            Recovery::Restarting { again: false }
+        );
+        // Someone else ended it, long after: the tray does not start it.
+        assert_eq!(follow_end(secs(600), Seen::Nobody), Recovery::ByHand);
+        assert_eq!(follow_end(secs(600), Seen::Busy), Recovery::ByHand);
+        // Nothing to end again meanwhile.
+        assert!(!Recovery::may_restart(Some(Recovery::Ending)));
     }
 
     #[test]
