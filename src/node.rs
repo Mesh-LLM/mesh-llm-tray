@@ -13,6 +13,9 @@ use std::time::Duration;
 const DEFAULT_CONSOLE_PORT: u16 = 3131;
 /// The scheduled task `mesh-llm setup --service` installs on Windows.
 const SERVICE_TASK: &str = "mesh-llm";
+/// How long a connection to the console has to stay open to count as served.
+/// A node that is still starting closes it at once.
+const HANGS_UP_WITHIN: Duration = Duration::from_millis(100);
 /// How long a node or its service gets to exit once told to.
 const END_WAIT: Duration = Duration::from_secs(5);
 
@@ -27,11 +30,27 @@ pub enum NodeState {
     Stopped,
 }
 
-/// Whether the node's console accepts a connection right now.
+/// Whether the node's console serves right now. While it starts, MeshLLM holds
+/// the port and closes each connection; a console that serves waits for the
+/// request.
 pub fn probe() -> NodeState {
     match connect() {
-        Ok(_) => NodeState::Running,
-        Err(_) => NodeState::Stopped,
+        Ok(stream) if !hangs_up(&stream) => NodeState::Running,
+        _ => NodeState::Stopped,
+    }
+}
+
+/// Whether the other side closes a connection on which nothing was asked.
+fn hangs_up(stream: &TcpStream) -> bool {
+    if stream.set_read_timeout(Some(HANGS_UP_WITHIN)).is_err() {
+        return false;
+    }
+    match stream.peek(&mut [0]) {
+        Ok(read) => read == 0,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
     }
 }
 
@@ -408,6 +427,22 @@ mod tests {
         assert_eq!(probe(), NodeState::Running);
         drop(listener);
         assert_eq!(probe(), NodeState::Stopped);
+    }
+
+    #[test]
+    fn a_node_that_only_holds_its_port_does_not_serve_yet() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // What MeshLLM does until its console is ready.
+        let starting = TcpStream::connect(addr).unwrap();
+        drop(listener.accept().unwrap());
+        assert!(hangs_up(&starting));
+        // A console waits for the request, whether it took the connection yet
+        // or not.
+        let waiting = TcpStream::connect(addr).unwrap();
+        assert!(!hangs_up(&waiting));
+        let _taken = listener.accept().unwrap();
+        assert!(!hangs_up(&waiting));
     }
 
     #[test]
