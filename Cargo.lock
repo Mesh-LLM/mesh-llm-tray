@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-llm-tray"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "serde_json",
  "tao",
