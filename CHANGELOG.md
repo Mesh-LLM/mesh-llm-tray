@@ -10,6 +10,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 - A frozen node is also restarted when the PC slept, or was too busy to run the tray, after the node had been silent for about 8 minutes. Windows takes no new connection to such a node by then, so the tray keeps the requests it had left open instead of asking again.
 - A node that takes more than 5 seconds to exit when the tray restarts it is started again as soon as it has gone, instead of staying stopped.
 - A restart after a driver update no longer uses up the one restart a day of a frozen node.
+- A node that someone stops with `mesh-llm stop` just after the tray restarted it, before its models are back, stays stopped. The tray does not take it for a start that failed.
 
 ## 0.4.4 (2026-12-23)
 

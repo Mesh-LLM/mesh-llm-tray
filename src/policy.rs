@@ -334,7 +334,8 @@ pub enum Cause {
 pub enum Recovery {
     /// The tray told it to end, and it has not exited yet.
     Ending,
-    /// The tray ended it and started it again, twice when nothing came.
+    /// The tray ended it and started it again. `again` once it needs no second
+    /// start: it has had it, or it came.
     Restarting { again: bool },
     /// Its models are back.
     Done,
@@ -382,14 +383,16 @@ const START_PATIENCE: Duration = Duration::from_secs(60);
 
 /// Where a restart stands, `since` the last start. A start the Task Scheduler
 /// ignored, its task still ending, is worth one more; it ignores that one too
-/// when the node is only slow to take its port. A node that has just started
-/// lists no model yet: only one that stays so has failed.
+/// when the node is only slow to take its port. A node that came and left is not
+/// started again: someone stopped it, or its service host starts it by itself.
+/// One that has just started lists no model yet: only one that stays so has
+/// failed.
 pub fn follow_restart(again: bool, since: Duration, seen: Seen) -> Recovery {
     match seen {
         Seen::Models => Recovery::Done,
         Seen::Nobody | Seen::NoModel if since >= NODE_PATIENCE => Recovery::Failed,
-        Seen::Nobody if since >= START_PATIENCE => Recovery::Restarting { again: true },
-        Seen::Nobody | Seen::NoModel | Seen::Busy => Recovery::Restarting { again },
+        Seen::Nobody if since < START_PATIENCE => Recovery::Restarting { again },
+        Seen::Nobody | Seen::NoModel | Seen::Busy => Recovery::Restarting { again: true },
     }
 }
 
@@ -765,7 +768,12 @@ mod tests {
         // Slow to load is no reason to start it again.
         assert_eq!(
             follow_restart(false, secs(900), Seen::Busy),
-            restarting(false)
+            restarting(true)
+        );
+        // It came, then someone stopped it: that is no start to try again.
+        assert_eq!(
+            follow_restart(true, secs(120), Seen::Nobody),
+            restarting(true)
         );
         assert_eq!(
             follow_restart(false, secs(60), Seen::Nobody),
@@ -782,7 +790,7 @@ mod tests {
         // It answers before it lists the model it is loading.
         assert_eq!(
             follow_restart(false, secs(5), Seen::NoModel),
-            restarting(false)
+            restarting(true)
         );
         assert_eq!(
             follow_restart(false, secs(600), Seen::NoModel),

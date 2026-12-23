@@ -1012,6 +1012,12 @@ fn follow_recovery(shown: &mut Shown, local: Local, game_mode: bool, silent: boo
     if after == before {
         return;
     }
+    let runs = matches!(after, Recovery::Restarting { .. });
+    if runs && seen != Seen::Nobody {
+        // It came: from here on it only has to load its models.
+        shown.recovery = Some((cause, after, since));
+        return;
+    }
     log(match (after, cause) {
         (Recovery::Restarting { again: false }, _) => "the node has exited: starting it again",
         (Recovery::ByHand, _) => "the node has not exited: stop it and start it again",
@@ -1021,7 +1027,7 @@ fn follow_recovery(shown: &mut Shown, local: Local, game_mode: bool, silent: boo
         (_, Cause::Gpu) => "the node restarted, but its models are not back",
         (_, Cause::Frozen) => "the node restarted, but does not answer",
     });
-    if matches!(after, Recovery::Restarting { .. }) {
+    if runs {
         start_again(shown, cause, node::start);
     }
     shown.recovery = Some((cause, after, Instant::now()));
@@ -1625,9 +1631,12 @@ mod tests {
         let mut shown = Shown::new(&Settings::default());
         follow_recovery(&mut shown, Local::Loaded, false, false);
         assert_eq!(recovery(&shown), None);
-        shown.recovery = Some((Cause::Gpu, restarting, Instant::now()));
+        let since = Instant::now() - Duration::from_secs(30);
+        shown.recovery = Some((Cause::Gpu, restarting, since));
         follow_recovery(&mut shown, Local::LoadingBack, false, false);
-        assert_eq!(recovery(&shown), Some(restarting));
+        // It came, and is not started again if someone stops it now.
+        let came = Recovery::Restarting { again: true };
+        assert_eq!(shown.recovery, Some((Cause::Gpu, came, since)));
         assert_eq!(
             seen(Cause::Gpu, Local::NoModel, false, false),
             Seen::NoModel
