@@ -8,7 +8,7 @@ A Windows notification-area icon for a local [MeshLLM](https://github.com/Mesh-L
 <img width="414" height="409" alt="image" src="https://github.com/user-attachments/assets/2d39e7f6-3e98-47b9-8f5c-9839f71e53c0" />
 
 
-- The MeshLLM logo in colour with a green badge while the node answers on `localhost:3131`, greyed otherwise. It checks every 3 seconds.
+- The MeshLLM logo in colour with a green badge while the node answers on `localhost:3131`, greyed otherwise. It checks every 3 seconds. A node that takes connections without answering for a minute shows as "MeshLLM does not answer". If its console and the port of its clients both stay silent for 10 minutes while it uses almost no processor, the tray restarts it through its scheduled task, at most once a day, and never during a game, a pause or a stop.
 - **Open console** opens the web console in the default browser.
 - **Start node** runs the background service `mesh-llm setup --service` installed (the `mesh-llm` scheduled task).
 - **Stop node** lets the node's models finish the requests they are answering, for 30 seconds at most: it pauses the node, unloads its models, then ends it. The menu says `MeshLLM is stopping...` meanwhile, and **Quit** ends the node at once. It ends only the node on the console port the icon watches, while `mesh-llm stop` ends every node of the PC. When the background service runs that node, its scheduled task ends first, so the service does not start it again. The item is greyed when the node is not the tray's to end: one started as administrator, or one inside another application such as the MeshLLM app.

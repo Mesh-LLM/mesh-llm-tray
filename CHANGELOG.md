@@ -5,6 +5,8 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 ## Unreleased
 
 - When an update of the NVIDIA driver restarts the GPU under a running node, that node gets no GPU memory any more, and refused its models after the next game until someone restarted it. The tray now restarts it by itself, once, and the menu says so. It does so only when the card has started again since the node did, at least half of its memory is free, the node serves no model, no game runs and nothing pauses the node. A node that the `mesh-llm` scheduled task did not start is left alone, and the menu asks to restart it.
+- A node that still runs but serves nobody any more is no longer called running. After a minute without an answer, the menu says "MeshLLM does not answer" and the icon turns grey. Before, the icon stayed green, since Windows itself takes the connections of such a node.
+- The tray restarts such a node by itself, at most once a day, and the menu says so. It does so only when a request has waited for 10 minutes on the console and another on the port of the clients, the node used less than 1 % of a processor core meanwhile, no game runs, nothing pauses or stops the node, no model is being loaded or unloaded, and the `mesh-llm` scheduled task started that node. A node that is only slow answers in the end, and the 10 minutes start again when the PC slept.
 
 ## 0.4.4 (2026-12-23)
 

@@ -190,6 +190,20 @@ mod imp {
 
         /// When it started, in seconds since 1970.
         pub fn started_at_unix(&self) -> Option<i64> {
+            let [created, _, _] = self.times()?;
+            // From 1601, as Windows counts.
+            Some((created / 10_000_000) as i64 - 11_644_473_600)
+        }
+
+        /// The processor time it has used, all cores together.
+        pub fn cpu_time(&self) -> Option<Duration> {
+            let [_, kernel, user] = self.times()?;
+            Some(Duration::from_nanos((kernel + user) * 100))
+        }
+
+        /// When it was created, then its time in the kernel and out of it, in
+        /// steps of 100 ns.
+        fn times(&self) -> Option<[u64; 3]> {
             let zero = FILETIME {
                 dwLowDateTime: 0,
                 dwHighDateTime: 0,
@@ -205,10 +219,10 @@ mod imp {
                     &mut user,
                 )
             } != 0;
-            // 100 ns steps since 1601.
-            let steps =
-                (i64::from(created.dwHighDateTime) << 32) | i64::from(created.dwLowDateTime);
-            ok.then(|| steps / 10_000_000 - 11_644_473_600)
+            let steps = |time: FILETIME| {
+                (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+            };
+            ok.then(|| [created, kernel, user].map(steps))
         }
 
         /// The id of the process that started it.
@@ -283,6 +297,10 @@ mod imp {
         }
 
         pub fn started_at_unix(&self) -> Option<i64> {
+            None
+        }
+
+        pub fn cpu_time(&self) -> Option<Duration> {
             None
         }
 

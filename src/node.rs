@@ -11,6 +11,8 @@ use std::time::Duration;
 
 /// The console port `mesh-llm` serves by default.
 const DEFAULT_CONSOLE_PORT: u16 = 3131;
+/// The port it serves its clients on by default.
+const DEFAULT_CLIENT_PORT: u16 = 9337;
 /// The scheduled task `mesh-llm setup --service` installs on Windows.
 const SERVICE_TASK: &str = "mesh-llm";
 /// How long a connection to the console has to stay open to count as served.
@@ -26,18 +28,34 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub enum NodeState {
     /// The console answers on its port.
     Running,
+    /// It takes connections there, and has answered none for a while.
+    Silent,
     /// Nothing answers.
     Stopped,
 }
 
 /// Whether the node's console serves right now. While it starts, MeshLLM holds
 /// the port and closes each connection; a console that serves waits for the
-/// request.
+/// request. One that has stopped serving takes connections too, until Windows
+/// holds as many as it may and refuses the next.
 pub fn probe() -> NodeState {
     match connect() {
         Ok(stream) if !hangs_up(&stream) => NodeState::Running,
+        Err(_) if port_is_taken() => NodeState::Running,
         _ => NodeState::Stopped,
     }
+}
+
+/// Whether the console answers a request, whatever it says.
+pub fn answers() -> bool {
+    request("GET", "/api/runtime", None).is_some()
+}
+
+/// The port the node serves its clients on, as its console names it.
+pub fn client_port() -> Option<u16> {
+    let (_, body) = request("GET", "/api/status", None)?;
+    let status: serde_json::Value = serde_json::from_str(&body).ok()?;
+    status.get("api_port")?.as_u64()?.try_into().ok()
 }
 
 /// Whether the other side closes a connection on which nothing was asked.
@@ -64,7 +82,11 @@ pub fn console_port() -> u16 {
 }
 
 fn connect() -> std::io::Result<TcpStream> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], console_port()));
+    connect_to(console_port())
+}
+
+fn connect_to(port: u16) -> std::io::Result<TcpStream> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300))
 }
 
@@ -197,6 +219,81 @@ impl Serving {
         }
         force(&self.process);
         self.process.gone_within(END_WAIT)
+    }
+}
+
+/// A request left open on a port.
+struct Open {
+    port: u16,
+    stream: TcpStream,
+}
+
+impl Open {
+    fn ask(port: u16, path: &str) -> Option<Self> {
+        let mut stream = connect_to(port).ok()?;
+        let head = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(head.as_bytes()).ok()?;
+        stream.set_nonblocking(true).ok()?;
+        Some(Self { port, stream })
+    }
+
+    /// Whether `node` still holds the port and has neither said anything nor
+    /// hung up.
+    fn waits_for(&self, node: &Process) -> bool {
+        process::listener(self.port) == Some(node.pid())
+            && self
+                .stream
+                .peek(&mut [0])
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
+/// A node that says nothing, with a request left open on its console and one on
+/// the port of its clients. A node that is only slow answers them in the end,
+/// however long it takes; one that no longer serves its connections never does.
+pub struct Unanswered {
+    pub node: Serving,
+    console: Open,
+    clients: Option<Open>,
+    /// The processor time the node had used when its clients' port was asked.
+    cpu: Duration,
+}
+
+impl Unanswered {
+    /// `None` when that node is not this user's to end, or cannot be asked now.
+    pub fn ask(client_port: Option<u16>) -> Option<Self> {
+        Self::ask_on(serving()?, console_port(), client_port)
+    }
+
+    pub fn ask_on(node: Serving, console: u16, client_port: Option<u16>) -> Option<Self> {
+        let mut asked = Self {
+            console: Open::ask(console, "/api/runtime")?,
+            clients: None,
+            cpu: Duration::ZERO,
+            node,
+        };
+        asked.ask_clients(client_port);
+        Some(asked)
+    }
+
+    /// Ask on the port of its clients, again when they got an answer there.
+    pub fn ask_clients(&mut self, client_port: Option<u16>) {
+        self.clients = Open::ask(client_port.unwrap_or(DEFAULT_CLIENT_PORT), "/v1/models");
+        self.cpu = self.node.process.cpu_time().unwrap_or_default();
+    }
+
+    pub fn console_waits(&self) -> bool {
+        self.console.waits_for(&self.node.process)
+    }
+
+    /// The processor time the node has used since both ports wait for an
+    /// answer. `None` when one of them does not.
+    pub fn cpu_if_silent(&self) -> Option<Duration> {
+        let waits = |open: &Open| open.waits_for(&self.node.process);
+        if !waits(&self.console) || !self.clients.as_ref().is_some_and(waits) {
+            return None;
+        }
+        self.node.process.cpu_time()?.checked_sub(self.cpu)
     }
 }
 
@@ -516,6 +613,57 @@ mod tests {
         );
         assert_eq!(service_record(""), None);
         assert_eq!(service_record("4312"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_node_that_says_nothing_on_both_ports_is_silent() {
+        let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
+        let settle = || std::thread::sleep(Duration::from_millis(100));
+        // Windows takes the connections of a program that never does, as it
+        // does for a node that no longer serves them.
+        let console = TcpListener::bind("127.0.0.1:0").unwrap();
+        let clients = TcpListener::bind("127.0.0.1:0").unwrap();
+        let this = Serving::of(std::process::id()).unwrap();
+        let mut asked = Unanswered::ask_on(this, port(&console), Some(port(&clients))).unwrap();
+        settle();
+        assert!(asked.console_waits() && asked.cpu_if_silent().is_some());
+
+        // Its clients get an answer, late: it is not frozen.
+        let (mut client, _) = clients.accept().unwrap();
+        settle();
+        assert!(asked.cpu_if_silent().is_some());
+        client.write_all(b"H").unwrap();
+        settle();
+        assert!(asked.console_waits() && asked.cpu_if_silent().is_none());
+
+        // Asked again, it says nothing there any more, then leaves that port.
+        asked.ask_clients(Some(port(&clients)));
+        settle();
+        assert!(asked.cpu_if_silent().is_some());
+        let left = port(&clients);
+        drop(clients);
+        assert!(asked.console_waits() && asked.cpu_if_silent().is_none());
+        asked.ask_clients(Some(left));
+        assert!(asked.cpu_if_silent().is_none());
+
+        // Its console only hangs up: it runs.
+        drop(console.accept().unwrap());
+        settle();
+        assert!(!asked.console_waits());
+
+        // Another program holds the port.
+        let mut other = hidden("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .spawn()
+            .unwrap();
+        let other_node = Serving::of(other.id()).unwrap();
+        let asked = Unanswered::ask_on(other_node, port(&console), None).unwrap();
+        settle();
+        let waits = asked.console_waits();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(!waits);
     }
 
     #[test]
