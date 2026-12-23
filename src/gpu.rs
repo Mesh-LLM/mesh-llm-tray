@@ -5,6 +5,58 @@
 //! looks like a game, and so is the desktop compositor.
 
 use crate::games::is_left_out;
+use crate::policy::Card;
+use std::io::Read;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+/// How long `nvidia-smi` gets to answer.
+const CARDS_WAIT: Duration = Duration::from_secs(5);
+
+/// The NVIDIA cards, as `nvidia-smi` lists them. Empty without one, and with a
+/// driver that does not say how long the card has been up.
+pub fn cards() -> Vec<Card> {
+    let Ok(mut child) = crate::node::hidden("nvidia-smi")
+        .args([
+            "--query-gpu=gpu_uptime,memory.total,memory.free",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    // The answer fits in the pipe, so it never waits for a reader.
+    let asked = Instant::now();
+    while matches!(child.try_wait(), Ok(None)) {
+        if asked.elapsed() >= CARDS_WAIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Vec::new();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut listed = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut listed);
+    }
+    cards_in(&listed)
+}
+
+/// One card a line: seconds up, then MiB in all and free.
+fn cards_in(listed: &str) -> Vec<Card> {
+    listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(|field| field.trim().parse().ok());
+            Some(Card {
+                up_for: Duration::from_secs(fields.next()??),
+                total_mib: fields.next()??,
+                free_mib: fields.next()??,
+            })
+        })
+        .collect()
+}
 
 /// Utilisation, in percent of one engine, that a program must reach for the
 /// GPU to count as busy. The compositor stays under 2 %; a game measured on an
@@ -397,5 +449,23 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert!(monitor.busiest(&[]).is_ok());
+    }
+
+    #[test]
+    fn the_cards_read_from_nvidia_smi() {
+        let card = |up_for, total_mib, free_mib| Card {
+            up_for: Duration::from_secs(up_for),
+            total_mib,
+            free_mib,
+        };
+        let listed = "22644, 12282, 7687\r\n57, 24564, 24000\r\n";
+        assert_eq!(
+            cards_in(listed),
+            [card(22_644, 12_282, 7_687), card(57, 24_564, 24_000)]
+        );
+        // A driver that does not say how long it has been up.
+        assert!(cards_in("[N/A], 12282, 7687\n").is_empty());
+        let unknown = "Field \"gpu_uptime\" is not a valid field to query.\n";
+        assert!(cards_in(unknown).is_empty());
     }
 }

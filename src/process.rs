@@ -2,9 +2,10 @@
 //! is found by who listens on the port, and held open from the click to the
 //! end: an id still held open never passes to another process.
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
-pub use imp::{Process, listener};
+pub use imp::{Process, listener, task_scheduler};
 
 /// Whether a program is a node of its own. An application that runs a node
 /// inside itself, as the MeshLLM app does, is not the tray's to end.
@@ -38,8 +39,24 @@ fn listener_in(table: &[u32], port: u16) -> Option<u32> {
         .map(|(_, pid)| pid)
 }
 
+/// The process that started `pid`, the one that started that one, and so on,
+/// `parents` giving the parent of each running process.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ancestors_in(parents: &HashMap<u32, u32>, pid: u32) -> Vec<u32> {
+    let mut chain = vec![pid];
+    while let Some(parent) = chain.last().and_then(|pid| parents.get(pid)) {
+        // The id of a parent that has exited may be a later process's.
+        if chain.contains(parent) {
+            break;
+        }
+        chain.push(*parent);
+    }
+    chain.split_off(1)
+}
+
 #[cfg(windows)]
 mod imp {
+    use std::collections::HashMap;
     use std::mem::size_of;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
@@ -51,6 +68,10 @@ mod imp {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -82,6 +103,42 @@ mod imp {
             table.resize(bytes as usize / size_of::<u32>() + 64, 0);
         }
         None
+    }
+
+    /// The process of the Task Scheduler service, which starts every task.
+    pub fn task_scheduler() -> Option<u32> {
+        let name: Vec<u16> = "Schedule".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: null names mean this machine and its default database; both
+        // handles are checked, and closed below.
+        let manager =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        if manager.is_null() {
+            return None;
+        }
+        // SAFETY: `manager` is open and `name` is NUL-terminated.
+        let service = unsafe { OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS) };
+        let mut pid = None;
+        if !service.is_null() {
+            // SAFETY: an all-zero SERVICE_STATUS_PROCESS is valid.
+            let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+            let mut needed = 0;
+            // SAFETY: `service` is open and `status` has the size given.
+            let ok = unsafe {
+                QueryServiceStatusEx(
+                    service,
+                    SC_STATUS_PROCESS_INFO,
+                    (&raw mut status).cast(),
+                    size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                    &mut needed,
+                )
+            } != 0;
+            pid = Some(status.dwProcessId).filter(|pid| ok && *pid != 0);
+            // SAFETY: `service` is open and closed only here.
+            unsafe { CloseServiceHandle(service) };
+        }
+        // SAFETY: `manager` is open and closed only here.
+        unsafe { CloseServiceHandle(manager) };
+        pid
     }
 
     /// A running process this user may end.
@@ -156,25 +213,31 @@ mod imp {
 
         /// The id of the process that started it.
         pub fn parent(&self) -> Option<u32> {
+            self.ancestors().first().copied()
+        }
+
+        /// The ids of the process that started it, of the one that started that
+        /// one, and so on.
+        pub fn ancestors(&self) -> Vec<u32> {
+            let mut parents = HashMap::new();
             // SAFETY: plain call; the handle is checked and closed below.
             let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
             if snapshot == INVALID_HANDLE_VALUE {
-                return None;
+                return Vec::new();
             }
             // SAFETY: an all-zero PROCESSENTRY32W is valid; its size is set next.
             let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
             entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-            let mut found = None;
             // SAFETY: `snapshot` is open and `entry` has its size set.
             let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-            while more && found.is_none() {
-                found = (entry.th32ProcessID == self.pid).then_some(entry.th32ParentProcessID);
+            while more {
+                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
                 // SAFETY: as above.
                 more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
             }
             // SAFETY: `snapshot` is open and closed only here.
             unsafe { CloseHandle(snapshot) };
-            found
+            super::ancestors_in(&parents, self.pid)
         }
     }
 
@@ -191,6 +254,10 @@ mod imp {
     use std::time::Duration;
 
     pub fn listener(_port: u16) -> Option<u32> {
+        None
+    }
+
+    pub fn task_scheduler() -> Option<u32> {
         None
     }
 
@@ -221,6 +288,10 @@ mod imp {
 
         pub fn parent(&self) -> Option<u32> {
             None
+        }
+
+        pub fn ancestors(&self) -> Vec<u32> {
+            Vec::new()
         }
     }
 }
@@ -277,6 +348,27 @@ mod tests {
         let elsewhere = table(&[row([192, 168, 1, 2], 3131, 30)]);
         assert_eq!(listener_in(&elsewhere, 3131), None);
         assert_eq!(listener_in(&[], 3131), None);
+    }
+
+    #[test]
+    fn ancestors_go_up_to_the_first_process_that_is_gone() {
+        // node, cmd, conhost, the Task Scheduler, a parent that has exited.
+        let parents = HashMap::from([(5, 4), (4, 3), (3, 2), (2, 1), (9, 2)]);
+        assert_eq!(ancestors_in(&parents, 5), [4, 3, 2, 1]);
+        assert!(ancestors_in(&parents, 7).is_empty());
+        // Windows gives ids again: that must not go round for ever.
+        let round = HashMap::from([(5, 4), (4, 5), (0, 0)]);
+        assert_eq!(ancestors_in(&round, 5), [4]);
+        assert!(ancestors_in(&round, 0).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn this_test_is_not_started_by_the_task_scheduler() {
+        let scheduler = task_scheduler().expect("Windows always runs it");
+        let this = Process::open(std::process::id()).unwrap();
+        assert!(!this.ancestors().is_empty());
+        assert_ne!(this.parent(), Some(scheduler));
     }
 
     #[cfg(windows)]
