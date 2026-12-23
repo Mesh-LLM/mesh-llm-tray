@@ -7,6 +7,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 - A `settings.json` that does not read, after an edit by hand for instance, is kept as `settings.broken.json` and the log says so. Before, the tray started from the defaults without a word and the next click wrote them over the file, with the names under `not_games` and the models game mode had to load back.
 - With `response = "reduce_priority"` in the node config, the menu says that a pause only lowers the priority of the node. Before, it asked to set `enabled = true`, which was already there.
 - When a running node does not answer, the menu says so. Before, it could read "Paused", "Not sharing" or "Game mode: models unloaded" while the node did the opposite.
+- **Not a game** also works for a program in exclusive full screen, such as a video player. Before, the menu could not name it, and a program already left out started game mode again as soon as it went full screen.
 
 ## 0.4.3 (2026-12-22)
 
