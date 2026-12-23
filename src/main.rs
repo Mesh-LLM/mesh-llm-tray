@@ -185,21 +185,12 @@ impl Drawn {
 
 impl Shown {
     fn new(settings: &Settings) -> Self {
-        // Models still to see back were asked for by the tray that ran
-        // before, maybe a second ago: the node may be loading them now.
-        let asked_before = if settings.game_mode {
-            &[]
-        } else {
-            settings.game_models.as_slice()
-        };
         Self {
             // An override still set by an earlier run is the tray's to lift.
             held: true,
             unloads: HashMap::new(),
-            loads: asked_before
-                .iter()
-                .map(|model| (model.clone(), Request::sent(None, Arc::default())))
-                .collect(),
+            // The tray that ran before may have asked for them a second ago.
+            loads: already_loading(settings, &HashMap::new()),
             gpu: gpu::Monitor::default(),
             gpu_since: None,
             auto_armed: true,
@@ -228,6 +219,28 @@ impl Request {
             answered,
         }
     }
+}
+
+/// The models still to see back after game mode, as if they had just been asked
+/// for: the node may be loading them now, and must not load them twice. The
+/// tries so far still count, so one the node dies on is given up in the end.
+fn already_loading(
+    settings: &Settings,
+    loads: &HashMap<String, Request>,
+) -> HashMap<String, Request> {
+    if settings.game_mode {
+        // Nothing is asked for before it ends.
+        return HashMap::new();
+    }
+    let request = |model: &String| Request {
+        tries: loads.get(model).map_or(1, |request| request.tries),
+        ..Request::sent(None, Arc::default())
+    };
+    settings
+        .game_models
+        .iter()
+        .map(|model| (model.clone(), request(model)))
+        .collect()
 }
 
 /// Where each request stands now.
@@ -721,9 +734,7 @@ fn refresh(
     } else if running {
         game_mode(settings, shown)
     } else {
-        // A stopped node forgot what it was asked.
-        shown.unloads.clear();
-        shown.loads.clear();
+        node_is_down(settings, shown);
         Local::Stopped
     };
     View {
@@ -734,6 +745,13 @@ fn refresh(
         can_start,
         can_stop: running && !stopping && node::serving().is_some(),
     }
+}
+
+/// A stopped node forgot what it was asked, and loads its own models as it
+/// starts again.
+fn node_is_down(settings: &Settings, shown: &mut Shown) {
+    shown.unloads.clear();
+    shown.loads = already_loading(settings, &shown.loads);
 }
 
 /// The first line of the menu.
@@ -1542,6 +1560,32 @@ mod tests {
         // During game mode nothing was asked for yet.
         settings.game_mode = true;
         assert!(Shown::new(&settings).loads.is_empty());
+    }
+
+    #[test]
+    fn a_node_that_starts_again_is_not_asked_at_once_for_what_it_loads_itself() {
+        let mut settings = Settings {
+            game_models: vec!["a".into()],
+            ..Settings::default()
+        };
+        let mut shown = Shown::new(&settings);
+        let second = Request {
+            tries: 2,
+            ..Request::sent(None, Arc::default())
+        };
+        shown.loads.insert("a".into(), second);
+        // Down for several polls.
+        for _ in 0..3 {
+            node_is_down(&settings, &mut shown);
+        }
+        let loads = asked(&shown.loads);
+        assert_eq!(policy::ask_load(loads.get("a").copied()), AskLoad::Wait);
+        // Loading "a" may be what ended the node: that is not tried for ever.
+        assert_eq!(loads["a"].tries, 2);
+        // During game mode there is nothing to wait for once it ends.
+        settings.game_mode = true;
+        node_is_down(&settings, &mut shown);
+        assert!(shown.loads.is_empty());
     }
 
     #[test]
