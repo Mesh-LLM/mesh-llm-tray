@@ -210,15 +210,24 @@ const LOAD_RETRY: Duration = Duration::from_secs(60);
 /// asking and the menu says no model is loaded.
 const LOAD_ATTEMPTS: u32 = 5;
 /// `mesh-llm load` and `unload` stop waiting for the node after 30 seconds. A
-/// command that failed near that says nothing about the node, which keeps the
-/// request and carries it out when its turn comes.
+/// command that failed near that without the node's answer says nothing about
+/// the node, which keeps the request and carries it out when its turn comes.
 const GAVE_UP_WAITING: Duration = Duration::from_secs(25);
 /// How long the node gets to finish such a request before it counts as lost.
 const NODE_PATIENCE: Duration = Duration::from_secs(600);
 
-/// Whether a command that ended brings the node's own answer.
-pub fn answered(success: bool, took: Duration) -> bool {
-    success || took < GAVE_UP_WAITING
+/// What `mesh-llm load` and `unload` print when the node answered with a
+/// refusal, and only then. A refusal can take as long as a load: the node reads
+/// the model before the GPU turns it down.
+const REFUSALS: [&str; 2] = [
+    "Failed to load runtime model",
+    "Failed to unload runtime model",
+];
+
+/// Whether a command that ended brings the node's own answer. `output` is what
+/// it printed.
+pub fn answered(success: bool, took: Duration, output: &str) -> bool {
+    success || took < GAVE_UP_WAITING || REFUSALS.iter().any(|text| output.contains(text))
 }
 
 /// A load or an unload sent to the node.
@@ -707,7 +716,12 @@ mod tests {
         assert_eq!(ask_load(None), AskLoad::Now);
         // `mesh-llm load` gave up waiting after 30 seconds; the node is still
         // loading, and a second request would load the model a second time.
-        let gave_up = answered(false, Duration::from_secs(30));
+        let gave_up = answered(
+            false,
+            Duration::from_secs(30),
+            "Load request to mesh-llm on port 3131 timed out while loading m; \
+             it may have been accepted and may still be running.",
+        );
         assert_eq!(ask_load(asked(150, 1, gave_up)), AskLoad::Wait);
         // Lost for good, after a while.
         assert_eq!(ask_load(asked(600, 1, gave_up)), AskLoad::Now);
@@ -715,12 +729,29 @@ mod tests {
 
     #[test]
     fn a_load_the_node_refused_is_asked_for_again_five_times() {
-        let refused = answered(false, Duration::from_secs(2));
+        let refused = answered(false, Duration::from_secs(2), "");
         assert_eq!(ask_load(asked(59, 1, refused)), AskLoad::Wait);
         assert_eq!(ask_load(asked(60, 4, refused)), AskLoad::Now);
         // The fifth gets as long as the others before game mode gives up.
         assert_eq!(ask_load(asked(3, 5, refused)), AskLoad::Wait);
         assert_eq!(ask_load(asked(60, 5, refused)), AskLoad::GiveUp);
+    }
+
+    #[test]
+    fn a_load_the_node_refused_late_is_asked_for_again_after_a_minute() {
+        // Seen after a game: the GPU turned the model down after 29 seconds.
+        let refused = answered(
+            false,
+            Duration::from_secs(29),
+            "❌ Failed to load runtime model\n\nModel: m\nReason: out of memory\n",
+        );
+        assert_eq!(ask_load(asked(59, 1, refused)), AskLoad::Wait);
+        assert_eq!(ask_load(asked(60, 1, refused)), AskLoad::Now);
+        assert!(answered(
+            false,
+            Duration::from_secs(29),
+            "❌ Failed to unload runtime model\n\nModel: m\nReason: busy\n",
+        ));
     }
 
     #[test]

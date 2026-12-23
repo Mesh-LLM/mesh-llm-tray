@@ -1028,8 +1028,12 @@ fn run_logged(
     std::thread::spawn(move || {
         let output = child.wait_with_output();
         let success = output.as_ref().is_ok_and(|output| output.status.success());
+        let printed = output.as_ref().map_or_else(
+            |_| String::new(),
+            |output| String::from_utf8_lossy(&output.stderr).into_owned(),
+        );
         told.store(
-            policy::answered(success, started.elapsed()),
+            policy::answered(success, started.elapsed(), &printed),
             Ordering::Release,
         );
         match output {
