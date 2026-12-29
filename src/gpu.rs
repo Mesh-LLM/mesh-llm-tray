@@ -6,6 +6,7 @@
 
 use crate::games::is_left_out;
 use crate::policy::Card;
+use std::collections::HashMap;
 use std::io::Read;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -104,6 +105,35 @@ fn is_no_game(program: &str) -> bool {
             .any(|prefix| program.starts_with(prefix))
 }
 
+/// A running process, as the system lists it.
+#[derive(Clone, Debug)]
+pub struct Process {
+    pub name: String,
+    pub parent: u32,
+}
+
+/// Children of its own name from which a program counts as a web-based desktop
+/// app: at least one draws, one reaches the network and one holds a window.
+const WEB_APP_CHILDREN: usize = 3;
+
+/// Whether the program behind `pid` draws for a desktop app built on a browser,
+/// such as Claude, Discord, Teams or VS Code: their windows cross the threshold
+/// with no game running. The process that draws is one of several children of a
+/// process of the same name. Only the process list is read: opening a game's
+/// process can upset its anti-cheat.
+fn draws_for_a_web_app(pid: u32, processes: &HashMap<u32, Process>) -> bool {
+    let Some(process) = processes.get(&pid) else {
+        return false;
+    };
+    let same_name = |other: &Process| other.name.eq_ignore_ascii_case(&process.name);
+    processes.get(&process.parent).is_some_and(same_name)
+        && processes
+            .values()
+            .filter(|other| other.parent == process.parent && same_name(other))
+            .count()
+            >= WEB_APP_CHILDREN
+}
+
 /// Parses a `GPU Engine` instance name such as
 /// `pid_1234_luid_0x00000000_0x0000D1E5_phys_0_eng_0_engtype_3D` into the pid
 /// and the engine type.
@@ -115,12 +145,12 @@ fn parse_instance(name: &str) -> Option<(u32, &str)> {
 }
 
 /// The busiest program at or above the threshold, the node, the desktop and
-/// the user's own `not_games` left out. `program_of` names a pid; a pid it cannot name still counts, as
-/// its pid, since a game that exits mid-read is still a game.
+/// the user's own `not_games` left out. A pid missing from `processes` still
+/// counts, as its pid, since a game that exits mid-read is still a game.
 fn busiest(
     samples: &[(String, f64)],
     not_games: &[String],
-    program_of: impl Fn(u32) -> Option<String>,
+    processes: &HashMap<u32, Process>,
 ) -> Option<Busy> {
     let mut best: Option<Busy> = None;
     for (instance, percent) in samples {
@@ -130,8 +160,13 @@ fn busiest(
         if *percent < BUSY_PERCENT || !BUSY_ENGINES.iter().any(|kind| engine.starts_with(kind)) {
             continue;
         }
-        let program = program_of(pid).unwrap_or_else(|| format!("pid {pid}"));
-        if is_no_game(&program) || is_left_out(&program, not_games) {
+        let program = processes
+            .get(&pid)
+            .map_or_else(|| format!("pid {pid}"), |process| process.name.clone());
+        if is_no_game(&program)
+            || is_left_out(&program, not_games)
+            || draws_for_a_web_app(pid, processes)
+        {
             continue;
         }
         if best.as_ref().is_none_or(|busy| *percent > busy.percent) {
@@ -146,6 +181,7 @@ fn busiest(
 
 #[cfg(windows)]
 mod imp {
+    use super::Process;
     use std::collections::HashMap;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -251,13 +287,13 @@ mod imp {
         }
     }
 
-    /// The executable name of every running process, by pid.
-    pub fn programs() -> HashMap<u32, String> {
-        let mut programs = HashMap::new();
+    /// Every running process, by pid.
+    pub fn processes() -> HashMap<u32, Process> {
+        let mut processes = HashMap::new();
         // SAFETY: plain call; the handle is checked and closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
-            return programs;
+            return processes;
         }
         // SAFETY: an all-zero PROCESSENTRY32W is valid; its size is set next.
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
@@ -270,16 +306,19 @@ mod imp {
                 .iter()
                 .position(|unit| *unit == 0)
                 .unwrap_or(entry.szExeFile.len());
-            programs.insert(
+            processes.insert(
                 entry.th32ProcessID,
-                String::from_utf16_lossy(&entry.szExeFile[..len]),
+                Process {
+                    name: String::from_utf16_lossy(&entry.szExeFile[..len]),
+                    parent: entry.th32ParentProcessID,
+                },
             );
             // SAFETY: as above.
             more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
         }
         // SAFETY: `snapshot` is open and closed only here.
         unsafe { CloseHandle(snapshot) };
-        programs
+        processes
     }
 
     /// # Safety
@@ -321,10 +360,7 @@ impl Monitor {
             self.query = None;
             return Err(());
         };
-        let programs = imp::programs();
-        Ok(busiest(&samples, not_games, |pid| {
-            programs.get(&pid).cloned()
-        }))
+        Ok(busiest(&samples, not_games, &imp::processes()))
     }
 
     #[cfg(not(windows))]
@@ -341,7 +377,21 @@ mod tests {
         samples: &[(String, f64)],
         program_of: impl Fn(u32) -> Option<String>,
     ) -> Option<Busy> {
-        super::busiest(samples, &[], program_of)
+        super::busiest(samples, &[], &processes(program_of))
+    }
+
+    /// Processes that no other one of the list started.
+    fn processes(program_of: impl Fn(u32) -> Option<String>) -> HashMap<u32, Process> {
+        (1..100)
+            .filter_map(|pid| Some((pid, process(&program_of(pid)?, 0))))
+            .collect()
+    }
+
+    fn process(name: &str, parent: u32) -> Process {
+        Process {
+            name: name.into(),
+            parent,
+        }
     }
 
     fn sample(pid: u32, engine: &str, percent: f64) -> (String, f64) {
@@ -421,10 +471,34 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_app_built_on_a_browser_is_not_a_game() {
+        // Seen on 28/12: the Claude app held 25 % of the 3D engine.
+        let mut processes = HashMap::from([
+            (10, process("Claude.exe", 1)),
+            (11, process("claude.exe", 10)),
+            (12, process("claude.exe", 10)),
+            (13, process("claude.exe", 10)),
+            // A game started by its own launcher, or that starts itself again.
+            (20, process("Game.exe", 1)),
+            (21, process("Game.exe", 20)),
+            (22, process("Game.exe", 20)),
+            (23, process("CrashReport.exe", 20)),
+        ]);
+        let busiest = |processes: &HashMap<u32, Process>| {
+            let samples = [sample(11, "3D", 60.0), sample(21, "3D", 25.0)];
+            super::busiest(&samples, &[], processes).map(|busy| busy.program)
+        };
+        assert_eq!(busiest(&processes).as_deref(), Some("Game.exe"));
+        // Once the app is gone, what is left of it proves nothing.
+        processes.remove(&10);
+        assert_eq!(busiest(&processes).as_deref(), Some("claude.exe"));
+    }
+
+    #[test]
     fn a_program_the_user_left_out_does_not_hide_a_game() {
         let samples = [sample(7, "3D", 60.0), sample(1, "3D", 40.0)];
         let not_games = ["CrosVM.exe".to_string()];
-        let busy = super::busiest(&samples, &not_games, named).unwrap();
+        let busy = super::busiest(&samples, &not_games, &processes(named)).unwrap();
         assert_eq!(busy.program, "MoonSweepers.exe");
     }
 

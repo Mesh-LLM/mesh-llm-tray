@@ -2,6 +2,10 @@
 
 Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https://semver.org/) and each one is a `vX.Y.Z` tag with a [GitHub release](https://github.com/Mesh-LLM/mesh-llm-tray/releases).
 
+## Unreleased
+
+- Automatic game mode no longer takes a desktop app built on a browser, such as Claude, Discord or Teams, for a game. Their windows can cross the 15 % threshold with no game running. A game made with the same tools still counts when it is in a game store's folder or in exclusive full screen.
+
 ## 0.4.5 (2026-12-24)
 
 - When an update of the NVIDIA driver restarts the GPU under a running node, that node gets no GPU memory any more, and refused its models after the next game until someone restarted it. The tray now restarts it by itself, once, and the menu says so. It does so only when the card has started again since the node did, at least half of its memory is free, the node serves no model, no game runs and nothing pauses the node. A node that the `mesh-llm` scheduled task did not start is left alone, and the menu asks to restart it.
