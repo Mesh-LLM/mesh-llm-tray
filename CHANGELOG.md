@@ -5,6 +5,7 @@ Notable changes to the MeshLLM tray. Versions follow [Semantic Versioning](https
 ## Unreleased
 
 - Automatic game mode no longer takes a desktop app built on a browser, such as Claude, Discord or Teams, for a game. Their windows can cross the 15 % threshold with no game running. A game made with the same tools still counts when it is in a game store's folder or in exclusive full screen.
+- Windows shows the name and the version of the tray in Task Manager, in its list of startup apps and in the properties of the file. Before, it only had the name of the file.
 
 ## 0.4.5 (2026-12-24)
 
